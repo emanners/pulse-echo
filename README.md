@@ -40,17 +40,17 @@ This gives you the full folder structure: inbox, issues, views, logs, and PM rul
 
 Open `project/PM/triage-rules.md` and fill in your priority bands, guiding principles, and user segments.
 
-Or take the shortcut — paste `project/PM/setup-interview.md` into a Claude session. It will interview you one question at a time and write the file for you. Takes about 15 minutes.
+Or take the shortcut — paste `project/PM/setup-interview.md` into a claude/codex session. It will interview you one question at a time and write the file for you. Takes about 15 minutes.
 
 **3. Tell your dev agent to write to the inbox**
 
-Add this instruction to your `CLAUDE.md` or agent system prompt:
+Add this instruction to your `claude/codex.md` or agent system prompt:
 
 > When you encounter a bug, task, or idea during your work, append a structured entry to `project/INBOX/dev-notes.md` using the format in that file.
 
 **4. Run the PM agent**
 
-Open a new Claude Code session. Paste the contents of `project/PM/pm-agent-prompt.md` as context, then say:
+Open a new claude/codex Code session. Paste the contents of `project/PM/pm-agent-prompt.md` as context, then say:
 
 ```
 process the inbox
