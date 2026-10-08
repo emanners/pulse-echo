@@ -1,0 +1,143 @@
+{
+  "_comment": "A real 19-window rig, with company and product names removed. Every workspace pairs an AGENT (left) with a SURFACE (right) — the thing you watch while the agent works: a dashboard, a brief, a console, a running app. Generic role names (money, pm, bugfix, seeding, analytics, release, learn) are kept because they transfer; project names are placeholders. Start from sessions.minimal.json if 19 is too many.",
+  "sessions": [
+    { "name": "ws0-portfolio", "workspace": 0, "side": "L",
+      "dir": "~/code/portfolio", "cmd": "resume-named portfolio",
+      "peer": "portfolio", "group": "company",
+      "owns": "company-wide PM: priorities, triage, what the business works on",
+      "not": "writing project code",
+      "asks": [{ "for": "budget, runway, what we can afford", "session": "ws2-money" }],
+      "brief": "project/AGENTS/briefs/portfolio.md" },
+
+    { "name": "dashboard", "workspace": 0, "side": "R", "type": "chrome",
+      "match": "title", "match_value": "priorities",
+      "url": "file://$HOME/code/portfolio/project/VIEWS/priorities.md",
+      "owns": "surface: today's priorities, at a glance" },
+
+    { "name": "ws1-project-b", "workspace": 1, "side": "L",
+      "dir": "~/code/project-b", "cmd": "resume-named project-b",
+      "peer": "project-b", "group": "project-b",
+      "owns": "the second product line, end to end",
+      "asks": [{ "for": "budget, runway impact", "session": "ws2-money" }],
+      "brief": "project/AGENTS/briefs/project-b.md" },
+
+    { "name": "project-b-brief", "workspace": 1, "side": "R", "type": "chrome",
+      "match": "title", "match_value": "daily brief",
+      "url": "file://$HOME/code/project-b/project/VIEWS/daily-brief.md",
+      "owns": "surface: the daily brief for that product line" },
+
+    { "name": "ws2-money", "workspace": 2, "side": "L",
+      "dir": "~/code/money", "cmd": "resume-named money",
+      "peer": "money", "group": "company",
+      "owns": "financial data, runway, categorisation, financial deliverables",
+      "not": "company prioritisation — that's the portfolio session",
+      "answers": "budget, runway, affordability and cost questions from any session — states the numbers; the asking agent decides",
+      "brief": "project/AGENTS/briefs/money.md" },
+
+    { "name": "ws2-health", "workspace": 2, "side": "R",
+      "dir": "~", "cmd": "ssh -t server 'cd ~/agents/health-agent && claude --resume'",
+      "peer": "health", "group": "infra",
+      "owns": "the always-on health agent, on the server",
+      "brief": "project/AGENTS/briefs/health.md" },
+
+    { "name": "ws3-analytics", "workspace": 3, "side": "L",
+      "dir": "~/code/product", "cmd": "resume-named analytics",
+      "peer": "analytics", "group": "product",
+      "owns": "product analytics: funnels, retention, cohort reads",
+      "not": "defects (bugfix) and roadmap (pm)",
+      "asks": [{ "for": "what to do about a finding", "session": "ws3-pm" }],
+      "brief": "project/AGENTS/briefs/analytics.md" },
+
+    { "name": "ws3-pm", "workspace": 3, "side": "R",
+      "dir": "~/code/product", "cmd": "resume-named pm",
+      "peer": "pm", "group": "product",
+      "owns": "product roadmap, issue triage, release planning",
+      "not": "writing fixes (bugfix) or analytics queries",
+      "asks": [
+        { "for": "budget, spend approval, cost of a proposed change", "session": "ws2-money" },
+        { "for": "company-level priority, does this fit the quarter", "session": "ws0-portfolio" },
+        { "for": "measurements from the data-acquisition crawlers", "session": "ws8-crawler" },
+        { "for": "what is in the next release, store review status, ship dates", "session": "ws8-release" }
+      ],
+      "brief": "project/AGENTS/briefs/pm.md" },
+
+    { "name": "ws4-bugfix", "workspace": 4, "side": "L",
+      "dir": "~/code/product", "cmd": "resume-named bugfix",
+      "peer": "bugfix", "group": "product",
+      "owns": "defects: reproduce, fix, verify",
+      "not": "roadmap and prioritisation — that's pm",
+      "asks": [
+        { "for": "whether a fix is worth prioritising", "session": "ws3-pm" },
+        { "for": "getting a merged fix into a release (commits, must-ship or not, how to verify)", "session": "ws8-release" }
+      ],
+      "brief": "project/AGENTS/briefs/bugfix.md" },
+
+    { "name": "ws4-seeding", "workspace": 4, "side": "R",
+      "dir": "~/code/product", "cmd": "resume-named seeding",
+      "peer": "seeding", "group": "product",
+      "owns": "data seeding: fixtures, test data, backfills",
+      "brief": "project/AGENTS/briefs/seeding.md" },
+
+    { "name": "ws5-project-c", "workspace": 5, "side": "L",
+      "dir": "~", "cmd": "autossh -M 0 -t mac 'cd ~/code/project-c && exec $SHELL -lic \"claude --continue\"'",
+      "group": "project-c",
+      "owns": "a project that lives on the other machine",
+      "_note": "No peer: it runs over ssh, so cross-session messaging cannot reach it. Remote agents are addressable only on the machine they run on." },
+
+    { "name": "ws5-console", "workspace": 5, "side": "R",
+      "dir": "~", "cmd": "autossh -M 0 -t mac 'cd ~/code/project-c && exec $SHELL -l'",
+      "owns": "surface: a plain console beside that project" },
+
+    { "name": "ws6-project-d", "workspace": 6, "side": "L",
+      "dir": "~", "cmd": "autossh -M 0 -t mac 'cd ~/code/project-d && exec $SHELL -lic \"claude --continue\"'",
+      "group": "project-d",
+      "owns": "a second project on the other machine — same pattern, repeated" },
+
+    { "name": "ws6-console", "workspace": 6, "side": "R",
+      "dir": "~", "cmd": "autossh -M 0 -t mac 'cd ~/code/project-d && exec $SHELL -l'",
+      "owns": "surface: a plain console beside that project" },
+
+    { "name": "ws7-control-centre", "workspace": 7, "side": "L",
+      "dir": "~", "cmd": "resume-named control-centre",
+      "peer": "control-centre", "group": "infra",
+      "owns": "system, OS, infra and ops across every machine; file management",
+      "not": "project management — that's the portfolio session",
+      "brief": "project/AGENTS/briefs/control-centre.md" },
+
+    { "name": "ws7-shell", "workspace": 7, "side": "R",
+      "dir": "~", "cmd": ":",
+      "owns": "surface: a scratch shell, deliberately empty" },
+
+    { "name": "ws8-crawler", "workspace": 8, "side": "L",
+      "dir": "~/code/product", "cmd": "resume-named crawler",
+      "peer": "crawler", "group": "product",
+      "owns": "data acquisition: crawlers, candidate datasets and the reports from them",
+      "not": "defects (bugfix), roadmap and prioritisation (pm), product analytics (analytics)",
+      "answers": "what the measurements say — states the numbers; the asking agent decides",
+      "asks": [
+        { "for": "whether a crawl target is worth pursuing, and terms-of-service go/no-go", "session": "ws3-pm" },
+        { "for": "the event semantics behind the demand model", "session": "ws3-analytics" }
+      ],
+      "brief": "project/AGENTS/briefs/crawler.md" },
+
+    { "name": "ws8-release", "workspace": 8, "side": "R",
+      "dir": "~/code/product", "cmd": "resume-named release",
+      "peer": "release", "group": "product",
+      "owns": "releases: version train, release notes, version bump, builds, store submission tracking, issue close-out, post-release checks",
+      "not": "writing features or fixes (bugfix), roadmap and prioritisation (pm), production promotion, store-listing changes, copy approval (you)",
+      "answers": "what is in the next release, its status in review, when it ships, and how a shipped change performed",
+      "asks": [
+        { "for": "whether an item is in or out of a release, and release timing against priorities", "session": "ws3-pm" },
+        { "for": "fix status, test evidence and how to verify a fix", "session": "ws4-bugfix" },
+        { "for": "post-release reads beyond the standard checks", "session": "ws3-analytics" }
+      ],
+      "brief": "project/AGENTS/briefs/release.md" },
+
+    { "name": "learn", "workspace": 9, "side": "L",
+      "dir": "~/learn", "cmd": "resume-named learn",
+      "peer": "learn",
+      "owns": "general research and learning: explain a technology, evaluate an approach, read up on something — no project ownership",
+      "not": "anything with a deliverable attached — that belongs to the session that owns the project",
+      "brief": "project/AGENTS/briefs/learn.md" }
+  ]
+}

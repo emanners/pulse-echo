@@ -1,0 +1,56 @@
+{
+  "_comment": "The agent layer. One entry per window. Every workspace pairs an AGENT (left) with a SURFACE (right) — the thing you look at while the agent works: a dashboard, docs, an emulator, an IDE. Replace these four with your own; keep the pairing.",
+  "sessions": [
+    {
+      "name": "ws0-pm",
+      "workspace": 0,
+      "side": "L",
+      "dir": "~/code/your-project",
+      "cmd": "resume-named pm",
+      "peer": "pm",
+      "group": "your-project",
+      "owns": "issue lifecycle, triage, prioritisation, views and daily logs",
+      "not": "implementing code — that belongs to the dev session",
+      "answers": "what is prioritised and why, which triage principle applied",
+      "brief": "project/AGENTS/briefs/pm.md"
+    },
+    {
+      "name": "ws0-views",
+      "workspace": 0,
+      "side": "R",
+      "type": "chrome",
+      "match": "title",
+      "match_value": "kanban",
+      "url": "file://$HOME/code/your-project/project/VIEWS/kanban.md",
+      "owns": "the surface: what the work looks like right now"
+    },
+    {
+      "name": "ws1-dev",
+      "workspace": 1,
+      "side": "L",
+      "dir": "~/code/your-project",
+      "cmd": "resume-named dev",
+      "peer": "dev",
+      "group": "your-project",
+      "owns": "implementation: write the code, make the tests pass",
+      "not": "deciding what is worth building — that's pm",
+      "asks": [
+        {
+          "for": "whether an issue is worth doing now, and its priority",
+          "session": "ws0-pm"
+        }
+      ],
+      "brief": "project/AGENTS/briefs/dev.md"
+    },
+    {
+      "name": "ws1-app",
+      "workspace": 1,
+      "side": "R",
+      "type": "chrome",
+      "match": "title",
+      "match_value": "localhost",
+      "url": "http://localhost:3000",
+      "owns": "the surface: the running app beside the agent building it"
+    }
+  ]
+}

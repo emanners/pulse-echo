@@ -34,7 +34,8 @@ You can be running in under 30 minutes.
 cp -r template/ your-project/project/
 ```
 
-This gives you the full folder structure: inbox, issues, views, logs, and PM rules.
+This gives you the full folder structure: inbox, issues, views, logs, PM rules
+and `AGENTS/` — the registry of which agents exist and what each one owns.
 
 **2. Define your triage rules**
 
@@ -82,12 +83,65 @@ Dev agent → INBOX/dev-notes.md → PM agent → ISSUES/issues.json → VIEWS/
 
 The human provides intent. The agents handle structure.
 
+### Two agents become ten
+
+That pattern holds for two agents. Past that, "the dev agent" and "the PM agent"
+stop being single things: you end up with several long-lived sessions, and
+without a record of who owns what they drift into each other's work.
+
+`AGENTS/sessions.json` is that record. One entry per session: where it runs, how
+it resumes, what it **owns**, what is **not** its remit, and who it **asks** when
+a question falls outside that. The `asks` edges turn a boundary into a route —
+when the dev session hits a prioritisation question it doesn't guess, it asks
+`pm` by name over Claude Code's own cross-session messaging.
+
+```
+AGENTS/sessions.json  →  who exists, what each owns, who asks whom
+AGENTS/briefs/*.md    →  each session's standing brief (durable)
+AGENTS/archive/       →  handover written by a session as it was retired
+```
+
+Each workspace pairs **an agent with a surface** — the thing you watch while the
+agent works: a dashboard, the docs, a running app, an emulator. One agent in
+focus, one place to see the result.
+
+A note worth knowing before you build on this: `--append-system-prompt` is
+**silently ignored when combined with `--resume`**. A role prompt therefore
+reaches a session only on the launch that creates it, and every later launch is
+a resume. That is why a remit lives in a file the session can re-read, not only
+in a flag. Be honest about what that buys: a brief *informs* an agent, it does
+not constrain one. See `template/AGENTS/README.md`.
+
+---
+
+## Checking it still reflects reality
+
+File-based memory degrades quietly. Inbox entries go untriaged, views drift from
+`issues.json`, closed work is never archived, and none of it announces itself.
+
+```bash
+project/PM/pulse-doctor            # from your repo root
+project/PM/pulse-doctor --quiet    # only problems, for a launcher or cron
+```
+
+It checks issues against the statuses **your own** `PM/rules.md` declares,
+flags open P0/P1 items nobody has touched, P2 items with no metric, inbox
+entries never processed, views older than the data, view references to issues
+that no longer exist, and whether the project sits on storage that keeps old
+versions. Exit code 1 when something needs attention.
+
+Run against a real 427-issue project it found a status outside the declared set,
+five stalled P1s, 27% of issues closed but never archived, and two stale views —
+none of which anyone had noticed.
+
 ---
 
 ## What's in this repo
 
 ```
 template/        Drop-in folder structure — copy this into your project
+template/AGENTS/ The agent registry: who exists, what each owns, who asks whom
+template/PM/     Rules, the setup interview, and pulse-doctor
 docs/            How the kernel works (prompt contract, audit log format)
 examples/        A worked triage-rules.md you can use as a starting point
 ```

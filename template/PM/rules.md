@@ -16,6 +16,28 @@ You do NOT:
 - rewrite large docs
 - delete raw inbox entries
 
+## Storage rules
+
+These two exist because agents destroy files and multiple agents write at once.
+Both failures are cheap to prevent and expensive to discover.
+
+**1. Memory lives on versioned storage.** This folder is living state, not code
+— keeping it out of the code repo's git history is fine, and often better. But
+it must sit somewhere that keeps old versions: Dropbox, OneDrive, a snapshotted
+NAS, or its own git repo. A plain network share is one stray `>` away from
+losing the project's memory with no recovery. Agents *do* overwrite files,
+including with error text they mistook for output.
+
+**2. One writer per file, or append-only.** Never have two agents editing the
+same file. `INBOX/` is append-only by design: add an entry, never rewrite or
+delete one. Where several agents must contribute to one file, each appends its
+own block and no one reformats anyone else's.
+
+This matters more off git than on it. Git at least *detects* a collision and
+refuses; Dropbox and OneDrive do not merge text — they silently write a
+"conflicted copy" alongside, or keep whichever write landed last. With several
+agents that is a certainty, not a risk.
+
 ## Triage Rules
 
 **You MUST follow /project/PM/triage-rules.md for all prioritisation decisions.**
@@ -59,10 +81,32 @@ Every issue should capture:
 
 Allowed statuses: new | triaged | in-progress | blocked | done | wont-fix
 
+### Closing and archiving
+
+`done` and `wont-fix` are terminal. An issue that reaches one stays in
+`issues.json` for the current cycle and is then moved to
+`ISSUES/archive/<period>.json`.
+
+Do this on a schedule, not when it gets annoying. Memory that only grows stops
+being memory: at a few thousand entries a human can no longer scan the file and
+an agent spends its context reading closed work. Archiving is not deletion —
+the record stays greppable, it just stops competing for attention.
+
 ### Deprioritisation Documentation
 
 When changing priority downward, document in the issue notes:
 - What was deprioritised, why (which triage principle), conditions for reconsideration
+
+## The agent layer
+
+`AGENTS/sessions.json` records which agents exist and what each owns. You are
+one entry in it. Read `AGENTS/README.md` before changing anyone's remit, and
+keep `AGENTS/briefs/*.md` in step with the registry — they are generated from
+it, so editing one without the other makes them disagree.
+
+When a request falls outside your remit, route it to the session that owns it
+rather than doing it yourself. When a new agent session is created, register it
+immediately: an unregistered session works today and is gone after a reboot.
 
 ## Views
 

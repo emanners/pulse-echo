@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Check a PulseEcho project's memory against its own rules.
+
+The agent layer has `workspace-doctor`; this is the same idea pointed at the
+work layer. It answers one question: does what is written down still reflect
+reality? File-based memory degrades quietly — inbox entries never triaged, views
+drifting from issues.json, closed work never archived — and none of that
+announces itself.
+
+  pulse-doctor                 run every check (from the repo root, or pass a path)
+  pulse-doctor /path/to/repo
+  pulse-doctor --quiet         only problems (for a launcher or cron)
+  pulse-doctor --stale 30      days before an untouched open issue is stale
+
+Exit 0 when clean, 1 when something needs attention.
+"""
+import json, os, re, sys, glob, time, datetime
+
+args = [a for a in sys.argv[1:] if not a.startswith("--")]
+ROOT = os.path.abspath(args[0]) if args else os.getcwd()
+QUIET = "--quiet" in sys.argv
+STALE = int(sys.argv[sys.argv.index("--stale") + 1]) if "--stale" in sys.argv else 30
+
+P = os.path.join(ROOT, "project") if os.path.isdir(os.path.join(ROOT, "project")) else ROOT
+TERMINAL = {"done", "wont-fix"}
+DEFAULT_ALLOWED = {"new", "triaged", "in-progress", "blocked", "done", "wont-fix"}
+
+
+def allowed_statuses(pdir):
+    """Read the project's OWN declared statuses from PM/rules.md.
+
+    A project may legitimately extend the vocabulary; imposing the template's
+    set would turn that into a false positive. Handles both the inline form
+    ("Allowed statuses: new | triaged | ...") and a bulleted list beneath the
+    heading. Falls back to the template default when nothing is declared.
+    """
+    import re
+    p = os.path.join(pdir, "PM", "rules.md")
+    try:
+        txt = open(p, errors="ignore").read()
+    except Exception:
+        return DEFAULT_ALLOWED, "default (no PM/rules.md)"
+    m = re.search(r"Allowed statuses:[ \t]*(.*)", txt, re.I)
+    if not m:
+        return DEFAULT_ALLOWED, "default (not declared)"
+    inline = m.group(1).strip()
+    if inline:
+        got = {x.strip().lower() for x in re.split(r"[|,/]", inline) if x.strip()}
+        if got:
+            return got, "PM/rules.md (inline)"
+    rest = txt[m.end():]
+    got = set()
+    for line in rest.splitlines():
+        line = line.strip()
+        if line.startswith(("-", "*")):
+            v = line.lstrip("-* ").strip().lower()
+            if v and " " not in v:
+                got.add(v)
+        elif got:
+            break
+    return (got, "PM/rules.md (list)") if got else (DEFAULT_ALLOWED, "default (empty declaration)")
+
+problems, notes = [], []
+def bad(m):  problems.append(m)
+def note(m): notes.append(m)
+
+ALLOWED, ALLOWED_SRC = allowed_statuses(P)
+
+if not os.path.isdir(os.path.join(P, "ISSUES")):
+    print(f"No PulseEcho project found at {P}\n"
+          f"  (expected ISSUES/, INBOX/, VIEWS/ — pass the repo root)", file=sys.stderr)
+    sys.exit(1)
+
+# ---------- issues.json ----------
+ipath = os.path.join(P, "ISSUES", "issues.json")
+issues = {}
+try:
+    raw = json.load(open(ipath))
+    issues = raw if isinstance(raw, dict) else {i.get("id", str(n)): i
+                                                for n, i in enumerate(raw)}
+except Exception as e:
+    bad(f"ISSUES/issues.json unreadable: {e}")
+
+now = time.time()
+def age_days(s):
+    for f in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return (now - datetime.datetime.strptime(str(s)[:19], f).timestamp()) / 86400
+        except Exception:
+            continue
+    return None
+
+open_issues, closed_here, missing_fields, bad_status = [], [], [], []
+REQUIRED = ("id", "title", "type", "status", "priority", "created")
+for k, v in issues.items():
+    if not isinstance(v, dict):
+        bad(f"issue {k} is not an object"); continue
+    miss = [f for f in REQUIRED if not v.get(f)]
+    if miss:
+        missing_fields.append(f"{k} (missing {', '.join(miss)})")
+    st = str(v.get("status", "")).lower()
+    if st and st not in ALLOWED:
+        bad_status.append(f"{k}: status '{v.get('status')}'")
+    if st in TERMINAL:
+        closed_here.append(k)
+    else:
+        open_issues.append((k, v))
+
+if missing_fields:
+    bad(f"{len(missing_fields)} issue(s) missing required fields — "
+        f"every issue needs id, title, type, status, priority, created "
+        f"(e.g. {', '.join(missing_fields[:3])})")
+if bad_status:
+    bad(f"{len(bad_status)} issue(s) with a status outside this project's own "
+        f"allowed set {sorted(ALLOWED)} [from {ALLOWED_SRC}]: "
+        f"{', '.join(bad_status[:3])}")
+
+# closed work still in the live file
+if closed_here:
+    arch = glob.glob(os.path.join(P, "ISSUES", "archive", "*.json"))
+    pct = 100 * len(closed_here) / max(len(issues), 1)
+    msg = (f"{len(closed_here)} of {len(issues)} issues ({pct:.0f}%) are done or "
+           f"wont-fix but still in issues.json")
+    if not arch:
+        msg += " — ISSUES/archive/ holds nothing yet; closed work never gets moved out"
+    (bad if pct >= 50 else note)(msg)
+
+# P2 without a metric; stale open issues
+no_metric = [k for k, v in open_issues
+             if str(v.get("priority", "")).upper() == "P2"
+             and "metric" not in json.dumps(v).lower()]
+if no_metric:
+    note(f"{len(no_metric)} open P2 issue(s) with no metric recorded "
+         f"(rules.md requires one): {', '.join(no_metric[:4])}")
+
+stale = []
+for k, v in open_issues:
+    a = age_days(v.get("last_updated") or v.get("created"))
+    if a is not None and a > STALE:
+        stale.append((k, a, str(v.get("priority", "?")).upper()))
+stale.sort(key=lambda x: -x[1])
+hot = [s for s in stale if s[2] in ("P0", "P1")]
+if hot:
+    bad(f"{len(hot)} open P0/P1 issue(s) untouched for over {STALE} days — "
+        f"either they aren't really P0/P1, or they're stuck "
+        f"({', '.join(f'{k} {a:.0f}d' for k, a, _ in hot[:3])})")
+if len(stale) > len(hot):
+    note(f"{len(stale)-len(hot)} other open issue(s) untouched for over {STALE} days")
+
+# ---------- inbox: entries never triaged ----------
+for f in glob.glob(os.path.join(P, "INBOX", "*.md")):
+    try:
+        text = open(f, errors="ignore").read()
+    except Exception:
+        continue
+    heads = re.findall(r"^#{1,3} +(.+)$", text, re.M)
+    done = len(re.findall(r"✓\s*processed", text, re.I))
+    if heads and done == 0 and len(heads) > 1:
+        bad(f"INBOX/{os.path.basename(f)}: {len(heads)} entries, none marked "
+            f"'✓ processed' — nothing here has been triaged into an issue")
+    elif heads and done < len(heads) - 1:
+        note(f"INBOX/{os.path.basename(f)}: {len(heads)-done} of {len(heads)} "
+             f"entries not yet marked processed")
+
+# ---------- views vs issues.json ----------
+vdir = os.path.join(P, "VIEWS")
+if os.path.isdir(vdir) and issues:
+    newest_issue = max([os.path.getmtime(ipath)] +
+                       [0])
+    for f in sorted(glob.glob(os.path.join(vdir, "*"))):
+        if os.path.isdir(f) or f.endswith(".log"):
+            continue
+        if os.path.getmtime(f) < newest_issue - 60:
+            d = (newest_issue - os.path.getmtime(f)) / 86400
+            note(f"VIEWS/{os.path.basename(f)} is {d:.1f} days older than "
+                 f"issues.json — regenerate it; views must match the data exactly")
+    ids_in_views = set()
+    for f in glob.glob(os.path.join(vdir, "*")):
+        if os.path.isfile(f):
+            try:
+                ids_in_views |= set(re.findall(r"\b[A-Z]{2,10}-\d{1,4}\b",
+                                               open(f, errors="ignore").read()))
+            except Exception:
+                pass
+    ghosts = sorted(i for i in ids_in_views if i not in issues)[:5]
+    if ghosts:
+        note(f"views reference issue id(s) absent from issues.json: {', '.join(ghosts)}")
+
+# ---------- storage rules ----------
+if not os.path.isdir(os.path.join(ROOT, ".git")):
+    inside_cloud = any(k in ROOT.lower() for k in
+                       ("dropbox", "onedrive", "google drive", "icloud", "nextcloud", "syncthing"))
+    if not inside_cloud:
+        bad("this project is neither in git nor on versioned cloud storage — "
+            "rules.md requires storage that keeps old versions, because agents "
+            "overwrite files and there is otherwise no recovery")
+
+# ---------- agent layer present? ----------
+if not os.path.isdir(os.path.join(P, "AGENTS")):
+    note("no AGENTS/ folder — the work is tracked but nothing records which "
+         "agents exist or what each owns. See the template's AGENTS/README.md")
+
+# ---------- report ----------
+label = os.path.basename(ROOT)
+if problems:
+    print(f"pulse-doctor [{label}] — needs attention:", file=sys.stderr)
+    for p in problems:
+        print(f"  ! {p}", file=sys.stderr)
+if notes and not QUIET:
+    print(f"\npulse-doctor [{label}] — worth knowing:")
+    for n in notes:
+        print(f"  - {n}")
+if not problems and not QUIET:
+    # Don't assert specifics the notes just contradicted — "inbox triaged"
+    # printed under a note saying 19 of 20 entries aren't is worse than silence.
+    tail = f" {len(notes)} thing(s) worth a look above." if notes else ""
+    print(f"pulse-doctor [{label}]: nothing needs attention — {len(issues)} issues, "
+          f"{len(open_issues)} open.{tail}")
+sys.exit(1 if problems else 0)
