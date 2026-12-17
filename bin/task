@@ -33,7 +33,11 @@ from pulselib import OWNER, OWNER_ID
 ROOT = pulselib.root()
 DIR = os.path.join(pulselib.agents_dir(ROOT), "tasks")
 os.makedirs(DIR, exist_ok=True)
-now = lambda: datetime.datetime.now().isoformat(timespec="seconds")
+# Microseconds, not seconds: the digest decides what is new by comparing a
+# task's `updated` stamp with the last acknowledgement. At one-second resolution
+# an outcome recorded in the same second as the ack compared equal and was never
+# shown. Stamps written before this change still sort correctly against new ones.
+now = lambda: datetime.datetime.now().isoformat(timespec="microseconds")
 me = os.environ.get("TASK_ACTOR", "")   # a session may set this; else inferred
 
 
@@ -72,6 +76,13 @@ def get(tid):
     p = path(tid)
     if not os.path.exists(p): sys.exit(f"no such task: {tid}")
     return json.load(open(p))
+
+
+def task_id(usage):
+    """The task id argument, or a usage line when it is missing."""
+    if len(sys.argv) < 3 or sys.argv[2].startswith("--"):
+        sys.exit(f"usage: task {usage}")
+    return sys.argv[2]
 
 
 def check_peer(who):
@@ -117,7 +128,8 @@ if cmd in ("new", "adopt"):
 
 # ---------------------------------------------------------------- dispatch
 elif cmd == "dispatch":
-    t = get(sys.argv[2]); to = check_peer(arg("--to") or sys.exit("needs --to <peer>"))
+    t = get(task_id("dispatch <id> --to <peer>"))
+    to = check_peer(arg("--to") or sys.exit("needs --to <peer>"))
     t["owner"] = to; t["chain"].append(to); t["status"] = "in-flight"; t["updated"] = now()
     t["history"].append({"at": now(), "what": f"dispatched to {to}"})
     save(t)
@@ -126,7 +138,7 @@ elif cmd == "dispatch":
 
 # ---------------------------------------------------------------- done/blocked
 elif cmd in ("done", "blocked"):
-    t = get(sys.argv[2])
+    t = get(task_id(f'{cmd} <id> "<what happened>" [--as <peer>]'))
     # Flags may sit anywhere; a flag (or its value) is never the note.
     rest, i = [], 3
     while i < len(sys.argv):
@@ -170,14 +182,14 @@ elif cmd == "mine":
         print(f"    {t['id']}  from {report_line(t)}  {t['task'][:66]}")
 
 elif cmd == "show":
-    t = get(sys.argv[2])
+    t = get(task_id("show <id>"))
     print(f"  {t['id']}  [{t['status']}]")
     print(f"  task:    {t['task']}")
     print(f"  chain:   {' -> '.join(t['chain'])}")
     print(f"  owner:   {t.get('owner')}")
     print(f"  reports to: {report_line(t)}")
     if t.get("report"): print(f"  report:  {t['report']}")
-    for h in t.get("history", []): print(f"    {h['at']}  {h['what']}")
+    for h in t.get("history", []): print(f"    {h['at'][:19]}  {h['what']}")
 
 elif cmd == "status":
     A = load_all()

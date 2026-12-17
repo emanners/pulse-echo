@@ -160,6 +160,18 @@ to, and the parts it does not yet cover, are in [`docs/recipe.md`](docs/recipe.m
 
 ---
 
+## Tests
+
+```
+python3 tests/test_task.py
+```
+
+Standard library only. The tests run `bin/task` against a throwaway project
+root and check exit codes, routing and the ledger files. `workspace-doctor` and
+the launch scripts are not yet covered.
+
+---
+
 ## What's in this repo
 
 ```
@@ -167,6 +179,7 @@ template/        Drop-in folder structure — copy this into your project
 template/AGENTS/ The agent registry: who exists, what each owns, who asks whom; tasks and standards
 template/PM/     Rules, the setup interview, and pulse-doctor
 bin/             The runtime: launch, place, resume by name, briefs, doctor, tasks, stage
+tests/           Tests for the task ledger
 skills/absorb/   The knowledge-capture skill for Claude Code (pairs with bin/absorb-index)
 docs/            How the kernel works (prompt contract, audit log format, the runtime, the recipe)
 examples/        A worked triage-rules.md you can use as a starting point
