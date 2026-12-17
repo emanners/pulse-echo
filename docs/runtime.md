@@ -8,6 +8,9 @@ chain where nothing is left sitting in a terminal nobody is looking at.
 They are plain Python and bash. There is no daemon, no database and no
 service: every script reads `project/AGENTS/` and stops.
 
+The specification they implement is [`recipe.md`](recipe.md); its opening
+table says which sections are built and which are still design.
+
 ## Install
 
 ```bash

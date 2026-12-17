@@ -155,7 +155,8 @@ task status             # the board
 Plain Python and bash, no daemon. Window placement is GNOME-only (it uses the
 Window Calls extension); everything else runs anywhere Claude Code does. The
 full description and the rules the scripts encode are in
-[`docs/runtime.md`](docs/runtime.md).
+[`docs/runtime.md`](docs/runtime.md). The specification the runtime is built
+to, and the parts it does not yet cover, are in [`docs/recipe.md`](docs/recipe.md).
 
 ---
 
@@ -167,6 +168,6 @@ template/AGENTS/ The agent registry: who exists, what each owns, who asks whom; 
 template/PM/     Rules, the setup interview, and pulse-doctor
 bin/             The runtime: launch, place, resume by name, briefs, doctor, tasks, stage
 skills/absorb/   The knowledge-capture skill for Claude Code (pairs with bin/absorb-index)
-docs/            How the kernel works (prompt contract, audit log format, the runtime)
+docs/            How the kernel works (prompt contract, audit log format, the runtime, the recipe)
 examples/        A worked triage-rules.md you can use as a starting point
 ```
