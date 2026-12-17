@@ -158,6 +158,10 @@ full description and the rules the scripts encode are in
 [`docs/runtime.md`](docs/runtime.md). The specification the runtime is built
 to, and the parts it does not yet cover, are in [`docs/recipe.md`](docs/recipe.md).
 
+The runtime was extracted from a private workspace where it has been in use
+since November 2026. It arrived here in two commits on 17 December; the history
+before that is the framework it grew from.
+
 ---
 
 ## Tests
