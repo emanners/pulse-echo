@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Print the PulseEcho project root, for the shell scripts in this directory.
+# Same rules as pulselib.find_root(): $PULSE_ROOT, else the nearest ancestor
+# with project/AGENTS/sessions.json, else ~/.config/pulse-echo/root.
+#
+#   pulse-root            print it (exit 2 if none)
+#   pulse-root --set DIR  remember DIR in ~/.config/pulse-echo/root
+set -u
+if [ "${1:-}" = "--set" ]; then
+  [ -n "${2:-}" ] || { echo "usage: pulse-root --set <dir>" >&2; exit 2; }
+  d=$(cd "$2" 2>/dev/null && pwd) || { echo "pulse-root: no such directory: $2" >&2; exit 2; }
+  [ -f "$d/project/AGENTS/sessions.json" ] || echo "pulse-root: note: $d has no project/AGENTS/sessions.json yet" >&2
+  mkdir -p ~/.config/pulse-echo && printf '%s\n' "$d" > ~/.config/pulse-echo/root
+  echo "$d"; exit 0
+fi
+if [ -n "${PULSE_ROOT:-}" ]; then echo "${PULSE_ROOT/#\~/$HOME}"; exit 0; fi
+p=$(pwd)
+while :; do
+  [ -f "$p/project/AGENTS/sessions.json" ] && { echo "$p"; exit 0; }
+  [ "$p" = "/" ] && break
+  p=$(dirname "$p")
+done
+if [ -s ~/.config/pulse-echo/root ]; then
+  r=$(head -1 ~/.config/pulse-echo/root); echo "${r/#\~/$HOME}"; exit 0
+fi
+echo "pulse-echo: no project root found. Set PULSE_ROOT, run inside a project with project/AGENTS/sessions.json, or: pulse-root --set <dir>" >&2
+exit 2

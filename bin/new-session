@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Create a new Claude session, register it so it survives reboots, and open it.
+#
+#   new-session <name>                        in the current directory
+#   new-session <name> --group product --owns "what it's responsible for"
+#   new-session <name> --ws 8 --side R        pin where it appears
+#
+# Without registering, a session you spin up today is gone from tomorrow's
+# layout — nothing records that it existed.
+#
+# Launched from inside a Claude session? Drop its env first, so the new window
+# is a top-level session. One that inherits CLAUDE_CODE_CHILD_SESSION runs
+# normally and saves no transcript.
+unset "${!CLAUDE_CODE_@}"
+unset CLAUDECODE CLAUDE_PID CLAUDE_EFFORT 2>/dev/null || true
+set -u
+name="${1:-}"
+[ -z "$name" ] && { echo "usage: new-session <name> [--group X] [--owns \"...\"] [--ws N] [--side L|R]"; exit 1; }
+shift
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TERMINAL="${PULSE_TERMINAL:-kitty}"
+
+dir="$(pwd)"
+# register first so the slot is reserved (register-session picks a free one)
+"$here/register-session" "$name" --dir "$dir" --cmd "resume-named $name" "$@" || exit 1
+"$here/regen-briefs" >/dev/null 2>&1 || true
+
+# Seed the charter on this FIRST launch. It is the one launch where
+# --append-system-prompt is honoured, so a brand-new session starts knowing
+# what it owns instead of guessing.
+charter=$("$here/pulse-charter" "$name" 2>/dev/null || true)
+
+# The charter goes via a file: charters are multi-line and travel badly
+# through environment variables and terminal argument quoting.
+if [ -n "$charter" ]; then
+  cf="$HOME/.cache/pulse-echo/charter-$name.txt"
+  mkdir -p "$(dirname "$cf")"; printf '%s\n' "$charter" > "$cf"
+  launch="claude --name '$name' --append-system-prompt \"\$(cat '$cf')\""
+else
+  launch="claude --name '$name'"
+fi
+case "$TERMINAL" in
+  kitty)
+    kitty --title "$name" --class "kitty-$name" --directory "$dir" \
+          -- bash -lc "$launch; exec \$SHELL" >/dev/null 2>&1 & disown ;;
+  *)
+    # Any other terminal: PULSE_TERMINAL is run with the command appended.
+    # morning-place will not find the window unless it carries class kitty-<name>.
+    $TERMINAL bash -lc "$launch; exec \$SHELL" >/dev/null 2>&1 & disown ;;
+esac
+echo "  opened '$name' in $dir"
+if command -v "$here/morning-place" >/dev/null 2>&1; then
+  sleep 4
+  "$here/morning-place" --auto >/dev/null 2>&1 & disown
+  echo "  placing… (run 'session-registry --list' to see it registered)"
+fi

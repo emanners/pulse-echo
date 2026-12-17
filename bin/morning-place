@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""Place the workspace windows: one agent/surface pair per workspace.
+
+GNOME only. Uses the Window Calls extension (window-calls@domandoman.xyz)
+DBus API to list, move and resize windows, and Mutter's DisplayConfig for the
+monitor layout. On another desktop this prints a note and exits 0, so the
+launcher still works; you just place windows yourself.
+
+Placement comes from the session registry (project/AGENTS/sessions.json), so
+it can never drift from what `morning` launches. Each entry is matched by
+window class `kitty-<name>` (terminals) or by title tokens (browser windows,
+which ignore a requested class).
+
+Two modes:
+- desk: two monitors, L -> left monitor, R -> right, each inset by GAP.
+- mobile (--mobile): one screen, the pair tiled left half / right half of
+  the primary monitor's work area, leaving a second monitor free.
+- --auto: whichever mode was used last (for tools that must not change it).
+
+  morning-place [--mobile|--auto] [--wait N] [--no-remember]
+"""
+import hashlib, json, os, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import pulselib
+
+GAP = 20   # px of wallpaper left around every window
+CACHE_DIR = os.path.expanduser("~/.cache/pulse-echo")
+WA_CACHE = os.path.join(CACHE_DIR, "workarea.json")
+MODE_FILE = os.path.join(CACHE_DIR, "place-mode")
+
+
+def load_placement():
+    out = []
+    for s in pulselib.sessions():
+        how = s.get("match", "class")
+        val = s["match_value"] if how == "title" else "kitty-" + s["name"]
+        out.append((how, val, s["workspace"], s["side"]))
+    if not out:
+        sys.exit("[morning-place] registry contains no sessions")
+    return out
+
+
+def matches(win, mtype, mval):
+    if mtype == "class":
+        return win.get("wm_class") == mval
+    if mtype == "title":
+        title = (win.get("title") or "").lower()
+        return all(tok in title for tok in mval.lower().split())
+    return False
+
+
+BUS = ["busctl", "--user", "call", "org.gnome.Shell",
+       "/org/gnome/Shell/Extensions/Windows", "org.gnome.Shell.Extensions.Windows"]
+
+
+def call(method, sig="", *args):
+    cmd = BUS + [method]
+    if sig:
+        cmd += [sig] + [str(a) for a in args]
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def list_windows():
+    out = call("List").stdout
+    raw = out[out.index('"') + 1:out.rindex('"')]
+    return json.loads(raw.encode().decode("unicode_escape"))
+
+
+def display_state():
+    out = subprocess.run(
+        ["busctl", "--user", "call", "-j", "org.gnome.Mutter.DisplayConfig",
+         "/org/gnome/Mutter/DisplayConfig", "org.gnome.Mutter.DisplayConfig", "GetCurrentState"],
+        capture_output=True, text=True).stdout
+    return json.loads(out)["data"]
+
+
+def monitor_x_by_side():
+    """Left/right monitor x-origins from Mutter's logical layout."""
+    xs = sorted(lm[0] for lm in display_state()[2])
+    if len(xs) == 1:
+        return {"L": xs[0], "R": xs[0]}
+    return {"L": xs[0], "R": xs[-1]}
+
+
+def primary_monitor_x():
+    logical = display_state()[2]
+    for lm in logical:
+        if lm[4]:
+            return lm[0]
+    return min(lm[0] for lm in logical) if logical else 0
+
+
+def layout_signature():
+    """Changes whenever monitors, modes, scale or arrangement change."""
+    data = display_state()
+    return hashlib.sha1(json.dumps(data[1:3], sort_keys=True).encode()).hexdigest()
+
+
+def frame_rect(wid):
+    out = call("GetFrameRect", "u", wid).stdout
+    raw = out[out.index('"') + 1:out.rindex('"')]
+    r = json.loads(raw.encode().decode("unicode_escape"))
+    return r["x"], r["y"], r["width"], r["height"]
+
+
+def work_area(sample_wid, monitor_x):
+    """True work area (x, y, w, h) of the monitor at monitor_x, measured by
+    maximizing a window and reading its frame (accounts for dock, top bar and
+    scaling). The sample window visibly jumps, so the result is cached per
+    monitor layout and measured again only when the layout changes."""
+    key = "%s|%s" % (layout_signature(), monitor_x)
+    try:
+        cache = json.load(open(WA_CACHE))
+    except Exception:
+        cache = {}
+    if key in cache:
+        return tuple(cache[key])
+    call("Unmaximize", "u", sample_wid)
+    call("Move", "uii", sample_wid, monitor_x + 8, 80)
+    call("Maximize", "u", sample_wid)
+    time.sleep(0.3)
+    wa = frame_rect(sample_wid)
+    call("Unmaximize", "u", sample_wid)
+    cache = {k: v for k, v in cache.items() if k.startswith(key.split("|")[0])}
+    cache[key] = list(wa)
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        json.dump(cache, open(WA_CACHE, "w"))
+    except Exception:
+        pass
+    return wa
+
+
+def workspace_count():
+    try:
+        out = subprocess.run(["dconf", "read", "/org/gnome/desktop/wm/preferences/num-workspaces"],
+                             capture_output=True, text=True).stdout.strip()
+        return int(out)
+    except Exception:
+        return None   # dynamic workspaces, or not GNOME
+
+
+def put(win, ws, rect, n_ws):
+    """Move a window to its workspace and rect, touching it only if it is not
+    already there. Returns True if anything changed."""
+    wid = win["id"]
+    if n_ws is not None and ws >= n_ws:
+        sys.stderr.write("[morning-place] %s wants workspace %d but only %d exist; left where it is\n"
+                         % (win.get("wm_class"), ws + 1, n_ws))
+        return False
+    try:
+        here = frame_rect(wid)
+    except Exception:
+        here = None
+    if here is not None and win.get("workspace") == ws and all(abs(a - b) <= 3 for a, b in zip(here, rect)):
+        return False
+    if win.get("workspace") != ws:
+        call("MoveToWorkspace", "uu", wid, ws)
+    call("Unmaximize", "u", wid)
+    call("MoveResize", "uiiuu", wid, *rect)
+    return True
+
+
+def find_win(windows, mtype, mval, placed):
+    for w in windows:
+        if w["id"] in placed:
+            continue
+        if matches(w, mtype, mval):
+            return w
+    return None
+
+
+def place_desk(placement, windows, placed, n_ws):
+    side_x = monitor_x_by_side()
+    for mtype, mval, ws, side in placement:
+        if mval in placed:
+            continue
+        win = find_win(windows, mtype, mval, set(placed.values()))
+        if win is None:
+            continue
+        x, y, w, h = work_area(win["id"], side_x[side])
+        moved = put(win, ws, (x + GAP, y + GAP, w - 2 * GAP, h - 2 * GAP), n_ws)
+        placed[mval] = win["id"]
+        print(f"{'placed' if moved else 'ok'} {mval} -> workspace {ws}, {side}")
+
+
+def place_mobile(placement, windows, placed, n_ws):
+    px = primary_monitor_x()
+    for mtype, mval, ws, side in placement:
+        if mval in placed:
+            continue
+        win = find_win(windows, mtype, mval, set(placed.values()))
+        if win is None:
+            continue
+        x, y, w, h = work_area(win["id"], px)
+        colw = (w - 3 * GAP) // 2
+        wx = x + GAP if side == "L" else x + GAP + colw + GAP
+        moved = put(win, ws, (wx, y + GAP, colw, h - 2 * GAP), n_ws)
+        placed[mval] = win["id"]
+        print(f"{'placed' if moved else 'ok'} {mval} -> workspace {ws}, {side} half")
+
+
+def gnome_available():
+    try:
+        return call("List").returncode == 0
+    except FileNotFoundError:
+        return False
+
+
+def main():
+    if not gnome_available():
+        print("[morning-place] GNOME Window Calls extension not reachable — windows left where they opened.")
+        return 0
+    placement = load_placement()
+    if "--auto" in sys.argv:
+        try:
+            mobile = open(MODE_FILE).read().strip() != "desk"
+        except Exception:
+            mobile = True
+    else:
+        mobile = "--mobile" in sys.argv
+        if "--no-remember" not in sys.argv:
+            try:
+                os.makedirs(CACHE_DIR, exist_ok=True)
+                open(MODE_FILE, "w").write("mobile" if mobile else "desk")
+            except Exception:
+                pass
+    place = place_mobile if mobile else place_desk
+    n_ws = workspace_count()
+
+    wanted = {mval for _, mval, _, _ in placement}
+    placed = {}
+    wait = 60
+    if "--wait" in sys.argv:
+        try:
+            wait = int(sys.argv[sys.argv.index("--wait") + 1])
+        except Exception:
+            pass
+    deadline = time.time() + wait
+    first = True
+    while (first or time.time() < deadline) and set(placed) != wanted:
+        first = False
+        try:
+            windows = list_windows()
+        except Exception:
+            time.sleep(1)
+            continue
+        place(placement, windows, placed, n_ws)
+        if set(placed) != wanted:
+            time.sleep(1)
+
+    missing = wanted - set(placed)
+    if missing:
+        print(f"WARNING: never appeared: {', '.join(sorted(missing))}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

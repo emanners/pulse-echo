@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Register a Claude session into the workspace registry so it survives reboots.
+
+Without this, a session you spin up for a long-lived problem works fine today
+and is simply gone from tomorrow's layout — nothing records that it existed.
+
+  register-session <name>                      register, inferring sensible defaults
+  register-session <name> --ws 8 --side L      pin workspace / side explicitly
+  register-session <name> --dir ~/path --cmd "resume-named foo"
+  register-session <name> --owns "..." --not "..." --group product --peer foo
+  register-session <name> --brief project/AGENTS/briefs/foo.md
+  register-session --list                      show what's registered
+  register-session <name> --remove             take it out again
+
+Defaults when omitted: dir = current directory, cmd = `resume-named <name>`,
+peer = name, brief = project/AGENTS/briefs/<name>.md, and the first free
+(workspace, side) slot. The PM layer decides remits; this only records them.
+"""
+import os, subprocess, sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import pulselib
+from pulselib import key_label
+
+
+def warn_past_workspaces(sessions):
+    """GNOME with a fixed workspace count: moving a window past the last
+    workspace fails silently and it stays wherever it opened. Checked here so
+    a registration that cannot be placed says so at once."""
+    try:
+        n = int(subprocess.run(["dconf", "read", "/org/gnome/desktop/wm/preferences/num-workspaces"],
+                               capture_output=True, text=True, timeout=5).stdout.strip())
+    except Exception:
+        return  # not GNOME, or dynamic workspaces: nothing to check
+    over = sorted({s["workspace"] for s in sessions if s["workspace"] >= n})
+    if over:
+        print(f"  WARNING: GNOME has {n} workspaces (0-{n-1}) but the registry uses {over}. "
+              f"Those windows will not be placed. Raise it:\n"
+              f"    dconf write /org/gnome/desktop/wm/preferences/num-workspaces {max(over) + 2}")
+
+
+def free_slot(sessions):
+    taken = {(s["workspace"], s["side"]) for s in sessions}
+    for ws in range(40):
+        for side in ("L", "R"):
+            if (ws, side) not in taken:
+                return ws, side
+    return 0, "L"
+
+
+def arg(flag, default=None):
+    return sys.argv[sys.argv.index(flag) + 1] if flag in sys.argv else default
+
+
+def main():
+    root = pulselib.root()
+    doc = pulselib.load_registry(root)
+    sessions = doc["sessions"]
+
+    if "--list" in sys.argv or len(sys.argv) < 2:
+        for s in sessions:
+            peer = f"  (message as: {s['peer']})" if s.get("peer") else ""
+            print(f"  {key_label(s['workspace'])} {s['side']}  {s['name']}{peer}")
+        return
+    if sys.argv[1] in ("-h", "--help", "help"):
+        print(__doc__.strip()); return
+
+    name = sys.argv[1]
+    # A name is never a flag; otherwise `register-session --ws 8 foo` registers "--ws".
+    if name.startswith("-"):
+        sys.exit(f"'{name}' is a flag, not a session name — the name goes first:\n"
+                 f"  register-session <name> [--ws N --side L|R ...]")
+
+    existing = pulselib.find_session(sessions, name)
+
+    if "--remove" in sys.argv:
+        if not existing: sys.exit(f"no session named '{name}'")
+        sessions.remove(existing); pulselib.save_registry(doc, root)
+        print(f"  removed '{existing['name']}' from the registry"); return
+
+    if existing:
+        for flag, key in (("--dir", "dir"), ("--cmd", "cmd"), ("--owns", "owns"), ("--not", "not"),
+                          ("--group", "group"), ("--peer", "peer"), ("--brief", "brief"),
+                          ("--answers", "answers")):
+            v = arg(flag)
+            if v is not None: existing[key] = v
+        if arg("--ws"):   existing["workspace"] = int(arg("--ws"))
+        if arg("--side"): existing["side"] = arg("--side")
+        pulselib.save_registry(doc, root); warn_past_workspaces(sessions)
+        print(f"  updated '{name}'"); return
+
+    ws, side = free_slot(sessions)
+    home = os.path.expanduser("~")
+    entry = {
+        "name": name,
+        "workspace": int(arg("--ws", ws)),
+        "side": arg("--side", side),
+        "dir": arg("--dir", os.getcwd()).replace(home, "~"),
+        "cmd": arg("--cmd", f"resume-named {name}"),
+        "peer": arg("--peer", name),
+        "owns": arg("--owns", ""),
+        "not": arg("--not", ""),
+        "brief": arg("--brief", f"project/AGENTS/briefs/{name}.md"),
+    }
+    if arg("--group"):   entry["group"] = arg("--group")
+    if arg("--answers"): entry["answers"] = arg("--answers")
+    sessions.append(entry); pulselib.save_registry(doc, root); warn_past_workspaces(sessions)
+    print(f"  registered '{name}' -> {key_label(entry['workspace'])} {entry['side']}")
+    print(f"     dir: {entry['dir']}")
+    print(f"     cmd: {entry['cmd']}")
+    if not entry["owns"]:
+        print("     NOTE: no remit set. Add --owns/--not, then run regen-briefs.")
+    else:
+        print("     run regen-briefs to write its brief file")
+
+
+main()

@@ -24,6 +24,8 @@ is the point; the window manager is an implementation detail.
 | `sessions.minimal.json` | Two agents and two surfaces. Start here if the full rig is too much. |
 | `briefs/<peer>.md` | A session's standing brief, generated from its registry entry. Durable: survives restart and compaction. |
 | `archive/<name>-<date>.md` | Handover written by a session as it was retired, so its context isn't lost. |
+| `tasks/T-NNNN.json` | The task ledger: where each task came from, who holds it, what happened. Written by `task`. |
+| `standards/*.md` | Rules the work itself must meet (a UI standard, a release checklist), shared by several agents. |
 
 ### Which file to start from
 
@@ -70,10 +72,38 @@ actually has a `peer` name, or the route is decoration.
 4. Generate the briefs, and check the result:
 
 ```bash
+regen-briefs                    # write every brief from the registry
 session-registry --brief        # every brief, flags a missing file
 session-registry --peers <group>
 workspace-doctor                # drift between the registry and reality
 ```
 
-The tooling that reads this folder lives separately; this folder is just data,
-and stays readable without it.
+The tooling that reads this folder is `bin/` in the kernel repo (see
+`docs/runtime.md`); this folder is just data, and stays readable without it.
+
+## Fields
+
+| Field | Meaning |
+|---|---|
+| `name` | Window name; the terminal's class becomes `kitty-<name>` |
+| `workspace`, `side` | 0-based workspace, `L` or `R`. One agent and one surface per workspace |
+| `dir`, `cmd` | Where the window starts and what it runs, verbatim (`resume-named <peer>` for an agent) |
+| `type` | `kitty` (default) or `chrome` for a browser surface, with `url` |
+| `match`, `match_value` | How the placer finds a browser window: `title` plus tokens, since browsers ignore a requested class |
+| `peer` | The name other sessions message it by. No peer, no route |
+| `group` | Sessions that may message each other directly |
+| `owns`, `not`, `answers` | The remit. These three lines do most of the work |
+| `asks` | `[{"for": "...", "session": "<name>"}]`: a boundary turned into a route |
+| `brief` | Path of the standing brief, absolute or relative to the root |
+
+A top-level `reporting_lines` string is optional: one sentence saying which
+session each PM reports to and who holds the queue the owner clears. The
+tooling ignores it; people read it.
+
+## Tasks
+
+`task` carries a request from the front door down to whoever does it and the
+outcome back up the same chain, as files in `tasks/`. See `tasks/README.md`.
+It is what makes "blocked is a report, not a stop" true: `task blocked` names
+who to tell, and `workspace-doctor` puts every blocked task in front of
+whoever runs it next.

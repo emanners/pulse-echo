@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Bring the whole desk up: one terminal window per registered agent, one browser
+# app window per registered surface, each placed on its workspace.
+#
+#   morning            launch everything in the registry and place it
+#   morning --desk     place one window per monitor (default is --mobile: the
+#                      pair tiled side by side on the primary screen)
+#
+# Everything comes from the session registry (project/AGENTS/sessions.json).
+# Add or change a session there, not here: `session-registry --list` shows it.
+#
+# Launched from inside a Claude session? Drop its env so new windows are
+# top-level sessions. One that inherits CLAUDE_CODE_CHILD_SESSION runs normally
+# and saves no transcript.
+unset "${!CLAUDE_CODE_@}"
+unset CLAUDECODE CLAUDE_PID CLAUDE_EFFORT 2>/dev/null || true
+set -u
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MODE="--mobile"
+for a in "$@"; do [ "$a" = "--desk" ] && MODE=""; done
+
+# Hooks for machine-specific work that has to happen before the windows open
+# (waking a wireless keyboard, reconnecting Bluetooth, mounting a drive).
+# Keep that out of this file: put it in ~/.config/pulse-echo/pre-morning and
+# it runs here, in the background, so a sleeping device cannot delay the launch.
+PRE="$HOME/.config/pulse-echo/pre-morning"
+[ -x "$PRE" ] && { ( "$PRE" >/dev/null 2>&1 & ); }
+
+open_terminal() {
+    local title="$1" dir="$2" cmd="$3"
+    case "${PULSE_TERMINAL:-kitty}" in
+      kitty)
+        kitty --title "$title" --class "kitty-$title" --directory "$dir" \
+              -- bash -lc "$cmd; exec \$SHELL" >/dev/null 2>&1 & ;;
+      *)
+        # Other terminals: PULSE_TERMINAL is run with the command appended.
+        # morning-place matches kitty's --class; another terminal needs its own
+        # way of setting the window class, or placement is skipped for it.
+        (cd "$dir" && $PULSE_TERMINAL bash -lc "$cmd; exec \$SHELL") >/dev/null 2>&1 & ;;
+    esac
+    disown
+}
+
+open_browser_app() {   # standalone app-style browser window (no tabs/omnibox)
+    # Pin a profile so a cold start opens the app window directly instead of
+    # the profile picker, which can swallow the window.
+    "${PULSE_BROWSER:-google-chrome}" --profile-directory=Default --app="$1" --new-window >/dev/null 2>&1 &
+    disown
+}
+
+if ! _reg=$("$here/session-registry" --launch 2>/dev/null); then
+  echo "[morning] session registry unavailable — nothing launched." >&2
+  echo "          Set PULSE_ROOT or run from inside the project (see pulse-root)." >&2
+  exit 2
+fi
+while IFS=$'\t' read -r _name _dir _cmd; do
+  [ -n "$_name" ] || continue
+  if [ ! -d "$_dir" ]; then echo "[morning] SKIP $_name — directory missing: $_dir" >&2; continue; fi
+  open_terminal "$_name" "$_dir" "$_cmd"
+done <<< "$_reg"
+while IFS= read -r _url; do
+  [ -n "$_url" ] && open_browser_app "$_url"
+done < <("$here/session-registry" --chrome 2>/dev/null)
+
+# Place each window on its workspace (pairs: left, right). Polls the window
+# list until the windows appear (60 s max). GNOME + Window Calls only; on
+# another desktop this prints a note and exits.
+"$here/morning-place" $MODE >/dev/null 2>&1 &
+disown
+
+# Check the registry against reality while the windows settle: unregistered
+# sessions (they'd vanish at the next reboot), missing brief files, dead
+# routes, shared checkouts behind their upstream. --quiet prints nothing when
+# clean, so silence here means nothing needs attention.
+( sleep 8; "$here/workspace-doctor" --quiet 2>&1 ) &
+disown

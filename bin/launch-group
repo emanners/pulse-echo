@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Open just one group's windows from the registry, instead of the whole desk.
+#
+#   launch-group product          open them and place them
+#   launch-group product --dry    show what would open
+#   launch-group product --desk   one window per monitor (default tiles the pair)
+#   launch-group --list           which groups exist
+set -uo pipefail
+# Strip this process's Claude markers before spawning anything. A window that
+# inherits CLAUDE_CODE_CHILD_SESSION silently stops saving its transcript.
+unset "${!CLAUDE_CODE_@}"
+unset CLAUDECODE CLAUDE_PID CLAUDE_EFFORT 2>/dev/null || true
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT=$("$here/pulse-root") || exit 2
+REG="$ROOT/project/AGENTS/sessions.json"
+
+if [ "${1:-}" = "--list" ]; then
+  python3 - "$REG" <<'PY'
+import json,sys,collections
+S=json.load(open(sys.argv[1]))["sessions"]
+c=collections.Counter(s.get("group") for s in S if s.get("group"))
+for g,n in sorted(c.items()): print(f"  {g:12} {n} agent(s)")
+PY
+  exit 0
+fi
+
+GROUP="${1:-}"
+[ -z "$GROUP" ] && { echo "usage: launch-group <group> [--dry] [--desk]  |  launch-group --list"; exit 1; }
+DRY=""; MODE="--mobile"
+for a in "$@"; do [ "$a" = "--dry" ] && DRY=1; [ "$a" = "--desk" ] && MODE=""; done
+
+open_terminal() {
+    case "${PULSE_TERMINAL:-kitty}" in
+      kitty) kitty --title "$1" --class "kitty-$1" --directory "$2" -- bash -lc "$3; exec \$SHELL" >/dev/null 2>&1 & ;;
+      *)     (cd "$2" && $PULSE_TERMINAL bash -lc "$3; exec \$SHELL") >/dev/null 2>&1 & ;;
+    esac
+    disown
+}
+open_browser_app() {
+    "${PULSE_BROWSER:-google-chrome}" --profile-directory=Default --app="$1" --new-window >/dev/null 2>&1 &
+    disown
+}
+
+# A group's agents carry `group`; their paired surfaces don't, so pull in
+# anything sharing a workspace with one of them — otherwise the right-hand
+# window never opens.
+mapfile -t ROWS < <(python3 - "$REG" "$GROUP" <<'PY'
+import json,sys,os
+S=json.load(open(sys.argv[1]))["sessions"]; want=sys.argv[2]
+ws={s["workspace"] for s in S if s.get("group")==want}
+if not ws: sys.exit(0)
+for s in S:
+    if s["workspace"] not in ws: continue
+    if s.get("type")=="chrome":
+        print("\t".join(["chrome", s["name"], os.path.expandvars(s.get("url","")), ""]))
+    else:
+        print("\t".join(["kitty", s["name"], os.path.expandvars(os.path.expanduser(s.get("dir","~"))), s.get("cmd",":")]))
+PY
+)
+[ "${#ROWS[@]}" -eq 0 ] && { echo "no group '$GROUP' in the registry (try --list)"; exit 1; }
+
+for row in "${ROWS[@]}"; do
+  IFS=$'\t' read -r kind name a b <<< "$row"
+  if [ "$kind" = "chrome" ]; then
+    echo "  browser  $name  ->  $a"
+    [ -n "$DRY" ] || open_browser_app "$a"
+  else
+    if [ ! -d "$a" ]; then echo "  SKIP     $name  —  directory missing: $a" >&2; continue; fi
+    echo "  terminal $name  ->  $a   [$b]"
+    [ -n "$DRY" ] || open_terminal "$name" "$a" "$b"
+  fi
+done
+[ -n "$DRY" ] && exit 0
+
+echo; echo "  placing (${MODE:-desk mode}) …"
+sleep 6
+"$here/morning-place" $MODE 2>&1 | sed 's/^/    /'

@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""Check the workspace for drift between the registry and reality.
+
+Two failures motivated this. (1) A session existed and worked for hours while
+unregistered — it would have vanished at the next reboot with no warning,
+which is the exact thing the registry exists to prevent. (2) A shared checkout
+sat 24 commits behind its upstream, so a brief that existed on the branch
+looked missing on disk.
+
+  workspace-doctor              run every check
+  workspace-doctor --quiet      print only problems (used by `morning`)
+  workspace-doctor --no-fetch   skip the git fetch (offline / fast)
+  workspace-doctor --days N     how recent a session counts as "live" (default 7)
+
+Exit status is 0 when clean, 1 when anything needs attention, so it can gate.
+Occasional sessions that are fine to be down can be listed one per line in
+~/.config/pulse-echo/adhoc-sessions.
+"""
+import datetime, glob, json, os, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import pulselib
+from pulselib import expand as ex, OWNER_ID
+
+QUIET = "--quiet" in sys.argv
+NOFETCH = "--no-fetch" in sys.argv
+DAYS = int(sys.argv[sys.argv.index("--days") + 1]) if "--days" in sys.argv else 7
+
+problems, notes = [], []
+def bad(m):  problems.append(m)
+def note(m): notes.append(m)
+
+ROOT = pulselib.root()
+try:
+    SESSIONS = pulselib.sessions(ROOT)
+except Exception as e:
+    print(f"REGISTRY UNREADABLE: {e}", file=sys.stderr)
+    sys.exit(1)
+TASKS = os.path.join(pulselib.agents_dir(ROOT), "tasks")
+
+
+def proj_dir(d):
+    return ex("~/.claude/projects/" + ex(d).replace("/", "-").replace(".", "-"))
+
+
+def running_kitty_windows():
+    """{wm_class: (pid, elapsed_seconds)} for live kitty windows, read from
+    /proc rather than pgrep -f, which matches this script's own command line."""
+    out, hz = {}, os.sysconf("SC_CLK_TCK")
+    try:
+        uptime = float(open("/proc/uptime").read().split()[0])
+    except Exception:
+        return out
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            if open(f"/proc/{pid}/comm").read().strip() != "kitty":
+                continue
+            parts = [c for c in open(f"/proc/{pid}/cmdline", "rb").read().decode(errors="ignore").split("\0") if c]
+            if "--class" not in parts:
+                continue
+            cls = parts[parts.index("--class") + 1]
+            st = open(f"/proc/{pid}/stat").read().rsplit(") ", 1)[-1].split()
+            out[cls] = (int(pid), uptime - int(st[19]) / hz)
+        except Exception:
+            continue
+    return out
+
+
+def transcript_saving_off(pid):
+    """True if a claude process under this window carries the child-session
+    marker, which silently disables transcript saving. Only the claude process
+    itself is tested: the shells it spawns for its tools carry the marker by
+    design, and testing them reports every healthy session as broken."""
+    stack, seen = [pid], set()
+    while stack:
+        p = stack.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        try:
+            if open(f"/proc/{p}/comm").read().strip() == "claude":
+                env = open(f"/proc/{p}/environ", "rb").read().decode(errors="ignore")
+                if "CLAUDE_CODE_CHILD_SESSION=" in env:
+                    return True
+            kids = open(f"/proc/{p}/task/{p}/children").read().split()
+            stack.extend(int(k) for k in kids)
+        except Exception:
+            continue
+    return False
+
+
+def titles_in(projdir):
+    """{name: (newest mtime, cwd)} for every named session in a project dir.
+    cwd is read from the transcript itself; reversing the mangled folder name
+    back into a path is lossy."""
+    out = {}
+    for f in glob.glob(os.path.join(projdir, "*.jsonl")):
+        title, cwd = None, ""
+        try:
+            for line in open(f, errors="ignore"):
+                if '"custom-title"' in line:
+                    try:
+                        d = json.loads(line)
+                        if d.get("type") == "custom-title":
+                            title = d.get("customTitle")
+                    except Exception:
+                        pass
+                elif not cwd and '"cwd"' in line:
+                    try:
+                        cwd = json.loads(line).get("cwd", "") or ""
+                    except Exception:
+                        pass
+        except Exception:
+            continue
+        if title:
+            mt = os.path.getmtime(f)
+            if title not in out or mt > out[title][0]:
+                out[title] = (mt, cwd)
+    return out
+
+
+def deliberate_name(n):
+    """A chosen handle (`claude --name bugfix`) has no spaces and is short;
+    Claude Code's auto-generated conversation titles are sentences."""
+    return bool(n) and " " not in n and len(n) <= 24
+
+
+# ---------- 1. slots and structure ----------
+slots = {}
+for s in SESSIONS:
+    slots.setdefault((s["workspace"], s["side"]), []).append(s["name"])
+for k, v in slots.items():
+    if len(v) > 1:
+        bad(f"slot collision at workspace {k[0]} {k[1]}: {', '.join(v)}")
+
+by_name = {s["name"]: s for s in SESSIONS}
+for s in SESSIONS:
+    for a in s.get("asks", []):
+        if not isinstance(a, dict) or "session" not in a:
+            bad(f"{s['name']}: malformed asks entry {a!r} — each must be "
+                f'{{"for": "...", "session": "<name>"}}; the brief generator and charter builder skip it')
+            continue
+        t = by_name.get(a["session"])
+        if not t:
+            bad(f"{s['name']}: asks a session that isn't registered ({a['session']})")
+        elif not t.get("peer"):
+            note(f"{s['name']} -> {a['session']}: target has no peer name, so it can't be messaged ({a['for'][:40]})")
+
+# ---------- 2. dirs, resume targets, briefs ----------
+WINDOWS = running_kitty_windows()
+live_by_dir = {}
+for s in SESSIONS:
+    if s.get("type") == "chrome":
+        continue
+    d = ex(s.get("dir", "~"))
+    if not os.path.isdir(d):
+        bad(f"{s['name']}: working directory missing — {d}")
+        continue
+    cmd = s.get("cmd", "")
+    if cmd.startswith("resume-named"):
+        want = cmd.split()[-1]
+        if d not in live_by_dir:
+            live_by_dir[d] = titles_in(proj_dir(d))
+        if want not in live_by_dir[d]:
+            pid, elapsed = WINDOWS.get("kitty-" + s["name"], (None, 0))
+            if pid and elapsed > 900:
+                bad(f"{s['name']}: window up {elapsed/60:.0f} min with no transcript for '{want}' — "
+                    f"either nothing has been typed into it, or saving is off. Check it before "
+                    f"you rely on the session coming back.")
+            else:
+                note(f"{s['name']}: no session named '{want}' in {d} yet — it will start fresh "
+                     f"(charter applies on a new session)")
+    b = s.get("brief")
+    if b and not os.path.exists(pulselib.resolve(b, ROOT)):
+        bad(f"{s['name']}: brief file missing — {b}  (run regen-briefs)")
+    elif not b and s.get("owns") and s.get("peer"):
+        note(f"{s['name']}: has a remit but no brief file registered")
+
+# ---------- 2b. windows that are running but saving nothing ----------
+for s in SESSIONS:
+    if s.get("type") == "chrome" or not s.get("cmd", "").startswith("resume-named"):
+        continue
+    pid, _ = WINDOWS.get("kitty-" + s["name"], (None, 0))
+    if pid and transcript_saving_off(pid):
+        bad(f"{s['name']}: RUNNING BUT SAVING NOTHING — its claude has CLAUDE_CODE_CHILD_SESSION set, "
+            f"so this run's transcript is never written and the conversation dies with the window. "
+            f"Relaunch it from a shell with no CLAUDE_CODE_* vars (launch-group and morning strip them). "
+            f"Restarting claude inside the same window does NOT help — the environment survives `exec $SHELL`.")
+
+# ---------- 2c. live sessions, from Claude Code's own list ----------
+# `claude agents --json` lists every running session with its name, so
+# liveness need not be inferred from windows: a window can be open with its
+# claude gone, and two windows can run the same agent.
+try:
+    out = subprocess.run(["claude", "agents", "--json"], capture_output=True, text=True, timeout=20)
+    LIVE = json.loads(out.stdout) if out.returncode == 0 else None
+except Exception:
+    LIVE = None
+if LIVE is None:
+    note("live sessions: UNKNOWN — `claude agents --json` failed, so the "
+         "window-open-but-claude-gone and duplicate checks did not run")
+else:
+    live = {}
+    for a in LIVE:
+        if a.get("kind") != "interactive":
+            continue
+        n = (a.get("name") or "").rstrip(" ⑂")
+        live.setdefault(n, []).append(a)
+    for s in SESSIONS:
+        cmd = s.get("cmd", "")
+        if not cmd.startswith("resume-named"):
+            continue
+        want = cmd.split()[-1]
+        pid, elapsed = WINDOWS.get("kitty-" + s["name"], (None, 0))
+        if pid and want not in live and elapsed > 120:
+            bad(f"{s['name']}: window is open but no claude session named '{want}' is running in it — "
+                f"it has exited or crashed. Run `resume-named {want}` in that window.")
+        if len(live.get(want, [])) > 1:
+            dirs = ", ".join(a["cwd"].replace(ex("~"), "~") for a in live[want])
+            bad(f"{s['name']}: {len(live[want])} sessions named '{want}' are running ({dirs}) — "
+                f"messages to '{want}' are ambiguous. Close the extra one.")
+
+# ---------- 3. orphans: named, recently used, not registered ----------
+registered = set()
+for s in SESSIONS:
+    if s.get("peer"):
+        registered.add(s["peer"])
+    c = s.get("cmd", "")
+    if c.startswith("resume-named"):
+        registered.add(c.split()[-1])
+ADHOC = os.path.join(pulselib.CONFIG_DIR, "adhoc-sessions")
+if os.path.exists(ADHOC):
+    registered |= {l.strip() for l in open(ADHOC) if l.strip() and not l.lstrip().startswith("#")}
+
+cutoff = time.time() - DAYS * 86400
+SKIP = ("/tmp/", "/scratchpad", "/var/tmp/")   # throwaway probes aren't workspaces
+seen = {}
+for pd in glob.glob(ex("~/.claude/projects/*")):
+    if not os.path.isdir(pd):
+        continue
+    for name, (mt, cwd) in titles_in(pd).items():
+        if mt < cutoff or name in registered or not deliberate_name(name):
+            continue
+        if any(k in (cwd or pd) for k in SKIP):
+            continue
+        if name not in seen or mt > seen[name][0]:
+            seen[name] = (mt, cwd or pd)
+for name, (mt, where) in sorted(seen.items(), key=lambda x: -x[1][0]):
+    age = (time.time() - mt) / 3600
+    w = where.replace(os.path.expanduser("~"), "~")
+    bad(f"UNREGISTERED session '{name}' (used {age:.0f}h ago, {w}) — it will not come back after a "
+        f"reboot. Register it: cd {w} && register-session {name}")
+
+# ---------- 4. git checkout drift ----------
+repos = sorted({ex(s.get("dir", "~")) for s in SESSIONS if s.get("type") != "chrome"
+                and os.path.isdir(os.path.join(ex(s.get("dir", "~")), ".git"))})
+def git(d, *a, t=25):
+    try:
+        return subprocess.run(["git", "-C", d, *a], capture_output=True, text=True, timeout=t).stdout.strip()
+    except Exception:
+        return ""
+for d in repos:
+    up = git(d, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
+    if not up:
+        continue
+    if not NOFETCH:
+        git(d, "fetch", "--quiet", up.split("/")[0], t=30)
+    behind = git(d, "rev-list", "--count", f"HEAD..{up}")
+    dirty = len([l for l in git(d, "status", "--short").splitlines() if l.strip()])
+    if behind.isdigit() and int(behind) > 0:
+        msg = f"{os.path.basename(d)}: {behind} commits behind {up} — a file can exist on the branch and be absent on disk"
+        if dirty:
+            msg += f"; fast-forward blocked by {dirty} uncommitted file(s)"
+        bad(msg)
+
+# ---------- 5. blocked and stale tasks ----------
+# A blocked task is a report that has been MADE, so it belongs in front of
+# whoever reads this, not buried in a session's scrollback.
+def age_days(ts):
+    """Days since a naive local ISO stamp, or None if unreadable. A malformed
+    stamp must not take the whole check down."""
+    if not ts:
+        return None
+    try:
+        return (datetime.datetime.now() - datetime.datetime.fromisoformat(ts)).total_seconds() / 86400
+    except (ValueError, TypeError):
+        return None
+for f in glob.glob(os.path.join(TASKS, "T-*.json")):
+    try: t = json.load(open(f))
+    except Exception: continue
+    if t.get("status") == "blocked":
+        chain = t.get("chain", [])
+        up = chain[-2] if len(chain) >= 2 else (t.get("from") or OWNER_ID)
+        bad(f"BLOCKED TASK {t['id']} ({t.get('owner')}) needs: {(t.get('report') or '?')[:60]} — reports to {up}")
+    elif t.get("status") == "in-flight":
+        a = age_days(t.get("updated"))
+        if a is not None and a > 3:
+            note(f"task in flight but quiet — {t['id']} ({t.get('owner')}) untouched {a:.0f}d: {t['task'][:48]}")
+
+# ---------- report ----------
+if problems:
+    print("workspace-doctor — needs attention:", file=sys.stderr)
+    for p in problems:
+        print(f"  ! {p}", file=sys.stderr)
+if notes and not QUIET:
+    print("\nworkspace-doctor — worth knowing:")
+    for n in notes:
+        print(f"  - {n}")
+if not problems and not QUIET:
+    print(f"workspace-doctor: clean — {len(SESSIONS)} entries, {len(repos)} repo(s) checked, no drift.")
+sys.exit(1 if problems else 0)

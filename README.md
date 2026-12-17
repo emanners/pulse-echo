@@ -136,12 +136,37 @@ none of which anyone had noticed.
 
 ---
 
+## Running it
+
+The scripts that turn the registry into a working desk live in `bin/`: launch
+every registered session into its own window, place the windows, resume each
+Claude session by name, regenerate the briefs, check the registry against
+reality, and carry tasks down the chain and outcomes back up it.
+
+```bash
+export PATH="$PATH:/path/to/pulse-echo/bin"
+export PULSE_OWNER="Your Name"
+cd your-project && pulse-root --set .
+regen-briefs            # briefs from the registry
+morning                 # the whole desk, placed, then workspace-doctor
+task status             # the board
+```
+
+Plain Python and bash, no daemon. Window placement is GNOME-only (it uses the
+Window Calls extension); everything else runs anywhere Claude Code does. The
+full description and the rules the scripts encode are in
+[`docs/runtime.md`](docs/runtime.md).
+
+---
+
 ## What's in this repo
 
 ```
 template/        Drop-in folder structure — copy this into your project
-template/AGENTS/ The agent registry: who exists, what each owns, who asks whom
+template/AGENTS/ The agent registry: who exists, what each owns, who asks whom; tasks and standards
 template/PM/     Rules, the setup interview, and pulse-doctor
-docs/            How the kernel works (prompt contract, audit log format)
+bin/             The runtime: launch, place, resume by name, briefs, doctor, tasks, stage
+skills/absorb/   The knowledge-capture skill for Claude Code (pairs with bin/absorb-index)
+docs/            How the kernel works (prompt contract, audit log format, the runtime)
 examples/        A worked triage-rules.md you can use as a starting point
 ```

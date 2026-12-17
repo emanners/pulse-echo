@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Read the session registry and emit what the launcher and placer need.
+
+The registry is the single source of truth: project/AGENTS/sessions.json under
+the project root (see pulse-root for how the root is found).
+
+  session-registry --list          human-readable, with each session's remit
+  session-registry --peers [group] who owns what, and the name to message them by
+  session-registry --brief [name]  where a session's standing brief lives
+  session-registry --launch        tab-separated: name <TAB> dir <TAB> cmd  (terminal windows)
+  session-registry --chrome        one URL per line (browser app windows)
+  session-registry --placement     python tuples for morning-place
+If the registry is missing, exits 2 so callers can fall back to a built-in layout.
+"""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import pulselib
+from pulselib import expand, key_label
+
+
+def main():
+    mode = sys.argv[1] if len(sys.argv) > 1 else "--list"
+    root = pulselib.root()
+    S = pulselib.sessions(root)
+
+    if mode == "--launch":
+        for s in S:
+            if s.get("type", "kitty") != "kitty":
+                continue
+            # dir is expanded here; cmd is passed through VERBATIM (it may hold
+            # quotes and $SHELL meant for a remote shell — do not touch it)
+            print(f"{s['name']}\t{expand(s.get('dir', '~'))}\t{s['cmd']}")
+
+    elif mode == "--chrome":
+        for s in S:
+            if s.get("type") == "chrome":
+                print(os.path.expandvars(s["url"]))
+
+    elif mode == "--placement":
+        for s in S:
+            how = s.get("match", "class")
+            val = s["match_value"] if how == "title" else f"kitty-{s['name']}"
+            print(f'    ("{how}", "{val}", {s["workspace"]}, "{s["side"]}"),')
+
+    elif mode == "--peers":
+        # Who else is working, what they own, and the name to message them by.
+        # An agent uses this to route a task to whoever is responsible for it.
+        want = sys.argv[2] if len(sys.argv) > 2 else None
+        me = os.environ.get("SESSION_NAME", "")
+        shown = [s for s in S if (not want or s.get("group") == want) and s.get("name") != me]
+        print(f"Sessions in group '{want}':" if want else "All registered sessions:")
+        for s in shown:
+            if s.get("type") == "chrome":
+                continue
+            addr = s.get("peer")
+            line = f"  {s['name']}"
+            if s.get("group"): line += f"  [{s['group']}]"
+            print(line)
+            print(f'      message as: "{addr}"' if addr else "      message as: <not currently addressable>")
+            if s.get("owns"):    print(f"      owns: {s['owns']}")
+            if s.get("not"):     print(f"      not:  {s['not']}")
+            if s.get("answers"): print(f"      answers: {s['answers']}")
+            for a in s.get("asks", []):
+                if not isinstance(a, dict) or "session" not in a: continue
+                tgt = next((t for t in S if t["name"] == a["session"]), {})
+                addr = tgt.get("peer") or "<not addressable>"
+                print(f"      asks {tgt.get('name', a['session'])} (\"{addr}\") for: {a['for']}")
+        print()
+        print("Route a task to whoever OWNS it. If it is in your 'not' list, hand it over.")
+        print("Cross-group questions (budget, priority) follow the 'asks' lines above.")
+
+    elif mode == "--list":
+        for s in S:
+            print(f"  {key_label(s['workspace'])} {s['side']}  {s['name']}")
+            if s.get("owns"): print(f"           owns: {s['owns']}")
+            if s.get("not"):  print(f"           not:  {s['not']}")
+
+    elif mode == "--brief":
+        # Where a session's standing brief lives. A resumed session never
+        # receives a new charter, so the brief file is the durable copy.
+        want = sys.argv[2] if len(sys.argv) > 2 else None
+        rows = [x for x in S if x.get("brief")]
+        if want:
+            rows = [x for x in rows if x.get("peer") == want or x["name"] == want
+                    or x.get("cmd", "").endswith("resume-named " + want)]
+            if not rows:
+                print(f"no brief registered for '{want}'"); return
+        for x in rows:
+            miss = "" if os.path.exists(pulselib.resolve(x["brief"], root)) else "   [FILE MISSING]"
+            print(f"  {(x.get('peer') or x['name']):22} {x['brief']}{miss}")
+
+    else:
+        sys.stderr.write(__doc__); sys.exit(1)
+
+
+main()

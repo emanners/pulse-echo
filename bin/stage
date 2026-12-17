@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Stage a runnable script for the human, refusing to discard one they have not run.
+#
+# Why this exists: a single "last command" slot that any new staging silently
+# overwrote. A commit script was staged, then clobbered by an unrelated script
+# before it was run, and the work sat untracked overnight with nobody aware.
+#
+#   stage <file>            stage it (refuses if one is pending)
+#   stage <file> --replace  replace a pending one (only after telling the human)
+#   stage --status          what is pending
+#   stage --show            print the pending script
+#   stage --run             run the pending script; keep it staged if it fails
+#
+# Agents stage; the human runs `stage --run` (or a one-line wrapper of their
+# own) in a terminal they control. Nothing here executes on the agent's say-so.
+set -uo pipefail
+DIR="${PULSE_STAGE_DIR:-$HOME/.local/state/pulse-echo/staged}"
+CUR="$DIR/current.sh"
+OWNER="${PULSE_OWNER:-the owner}"
+mkdir -p "$DIR"
+
+case "${1:-}" in
+  --status)
+    if [ -f "$CUR" ]; then
+      echo "PENDING — staged $(date -r "$CUR" '+%F %H:%M'), not yet run:"
+      sed -n '2,6p' "$CUR" | grep -E '^#' | sed 's/^#/   /' | head -4
+      echo "   ($(wc -l < "$CUR") lines)  run it with:  stage --run"
+    else
+      echo "nothing pending"
+    fi
+    exit 0;;
+  --show)
+    [ -f "$CUR" ] && cat "$CUR" || echo "nothing pending"; exit 0;;
+  --run)
+    [ -f "$CUR" ] || { echo "Nothing staged. (An agent stages with: stage <file>)"; exit 0; }
+    bash "$CUR"; rc=$?
+    if [ "$rc" -eq 0 ]; then
+      mv "$CUR" "$DIR/done-$(date +%Y%m%d-%H%M%S).sh"
+    else
+      echo; echo "[stage] exited $rc — keeping it staged so it can be re-run." >&2
+    fi
+    exit $rc;;
+esac
+
+SRC="${1:-}"
+[ -z "$SRC" ] && { echo "usage: stage <file> [--replace] | stage --status | stage --show | stage --run" >&2; exit 2; }
+[ -f "$SRC" ] || { echo "stage: no such file: $SRC" >&2; exit 2; }
+
+if [ -f "$CUR" ] && [ "${2:-}" != "--replace" ]; then
+  cat >&2 <<MSG
+stage: REFUSED — a staged command is still pending and was never run.
+
+  staged:   $(date -r "$CUR" '+%F %H:%M')
+  lines:    $(wc -l < "$CUR")
+  purpose:  $(sed -n '2,8p' "$CUR" | grep -m1 -E '^# [A-Z]' | sed 's/^# //')
+
+Overwriting it would discard work $OWNER has not seen. Either:
+  - ask $OWNER to run \`stage --run\` first, or
+  - tell $OWNER what you are replacing and re-run with --replace, or
+  - fold your new steps into the pending script instead.
+MSG
+  exit 1
+fi
+
+if [ -f "$CUR" ]; then
+  mv "$CUR" "$DIR/replaced-$(date +%Y%m%d-%H%M%S).sh"
+  echo "  (previous pending script kept as replaced-*.sh)"
+fi
+cp "$SRC" "$CUR"; chmod +x "$CUR"
+echo "staged → stage --run  ($(wc -l < "$CUR") lines)"

@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Resume the NEWEST Claude session with a given name, in the current directory's
+# project. Names are set with `claude --name <x>` (stored as a `custom-title`
+# entry in the session .jsonl).
+#
+# Claude Code resumes by name natively (`claude --resume <name>`), and that is
+# what runs when the name is unique. It still hard-errors when a name matches
+# more than one session (rechecked 2026-11-04 on 2.1.317):
+#   Error: --resume "pm" matches 2 sessions. Pass one of these session IDs...
+# and duplicates accumulate because each compaction can spawn a new session
+# reusing the name, so with two or more matches this resumes the newest.
+#
+# Never `claude --continue` for a registered session: several conversations
+# share one directory, and --continue takes whichever was touched last.
+#
+#   resume-named analytics        resume newest session named "analytics"
+#   resume-named analytics --list show the matches, don't resume
+set -u
+name="${1:-}"; [ -z "$name" ] && { echo "usage: resume-named <session-name> [--list]"; exit 1; }
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# ~/.claude/projects/<cwd with / and . replaced by ->
+proj="$HOME/.claude/projects/$(pwd | sed 's/[/.]/-/g')"
+
+mapfile -t hits < <(python3 - "$proj" "$name" <<'PY'
+import sys,json,glob,os
+proj,want=sys.argv[1],sys.argv[2]
+out=[]
+for f in glob.glob(os.path.join(proj,'*.jsonl')):
+    title=None
+    try:
+        for line in open(f,errors='ignore'):
+            if '"custom-title"' in line:
+                try:
+                    d=json.loads(line)
+                    if d.get('type')=='custom-title': title=d.get('customTitle')
+                except Exception: pass
+    except Exception: continue
+    if title==want: out.append((os.path.getmtime(f), os.path.basename(f)[:-6]))
+for mt,sid in sorted(out,reverse=True): print(sid)
+PY
+)
+
+if [ "${2:-}" = "--list" ]; then
+  printf 'sessions named "%s" (newest first):\n' "$name"
+  printf '  %s\n' "${hits[@]:-<none>}"; exit 0
+fi
+
+# This session's CHARTER from the registry (what it owns, what it must not do,
+# who to ask for what). It reaches a session once, when it is CREATED; on
+# --resume it is accepted and ignored. It is still passed on resume, harmlessly,
+# in case a later version honours it. Empty when the name is not registered.
+charter=$("$here/pulse-charter" "$name" 2>/dev/null || true)
+
+# Nothing to resume: start a NEW session under this name rather than dropping
+# into the picker. A registered window must come up working on every restart,
+# and a freshly registered session has no transcript until it is first used.
+if [ "${#hits[@]}" -eq 0 ]; then
+  echo "[resume-named] no session named '$name' in $(pwd) — starting a new one." >&2
+  if [ -n "$charter" ]; then
+    exec claude --name "$name" --append-system-prompt "$charter"
+  fi
+  exec claude --name "$name"
+fi
+
+# Unique name: let Claude Code resolve it. Duplicates: the newest by id.
+target="${hits[0]}"
+[ "${#hits[@]}" -eq 1 ] && target="$name"
+if [ -n "$charter" ]; then
+  exec claude --resume "$target" --append-system-prompt "$charter"
+fi
+exec claude --resume "$target"

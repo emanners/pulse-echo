@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Retire a session: ask it to write its own handover, save that, then unregister.
+#
+#   archive-session <name>              archive it
+#   archive-session <name> --dry-run    show what would happen
+#   archive-session --list              what's already archived
+#
+# The point is that the session's accumulated context is not simply lost.
+# Before unregistering, the session itself writes a handover (what it was for,
+# key decisions, current state, what's unfinished) into project/AGENTS/archive/.
+set -u
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT=$("$here/pulse-root") || exit 2
+ARCHIVE="$ROOT/project/AGENTS/archive"
+mkdir -p "$ARCHIVE"
+
+if [ "${1:-}" = "--list" ]; then
+  echo "Archived sessions:"
+  ls -1t "$ARCHIVE"/*.md 2>/dev/null | while read -r f; do
+    printf "  %s  %s\n" "$(date -r "$f" '+%Y-%m-%d')" "$(basename "$f")"
+  done || echo "  (none yet)"
+  exit 0
+fi
+
+name="${1:-}"; dry="${2:-}"
+[ -z "$name" ] && { echo "usage: archive-session <name> [--dry-run]  |  archive-session --list"; exit 1; }
+
+# the session's working dir from the registry, so we look in the right project
+dir=$(PULSE_ROOT="$ROOT" python3 - "$name" "$here" <<'PYC'
+import sys, os
+sys.path.insert(0, sys.argv[2]); import pulselib
+m = pulselib.find_session(pulselib.sessions(), sys.argv[1])
+if m: print(pulselib.expand(m.get("dir", "~")))
+PYC
+)
+dir="${dir:-$(pwd)}"
+echo "  session dir: $dir"
+
+# newest session file carrying that name
+sid=$(cd "$dir" && "$here/resume-named" "$name" --list 2>/dev/null | sed -n '2p' | tr -d ' ')
+[ -z "$sid" ] || [ "$sid" = "<none>" ] && { echo "  no session named '$name' found in $dir"; exit 1; }
+echo "  session id:  $sid"
+
+out="$ARCHIVE/${name}-$(date +%Y-%m-%d).md"
+if [ "$dry" = "--dry-run" ]; then
+  echo "  WOULD write handover -> ${out#$HOME/}"
+  echo "  WOULD unregister '$name'"
+  exit 0
+fi
+
+echo "  asking the session to write its handover (this takes a moment)…"
+# --fork-session branches a read-only copy: it works even when the session is
+# running (a plain --resume refuses with "that session is running") and never
+# disturbs the live conversation.
+# env -u ANTHROPIC_API_KEY: a stale key in the shell rc takes precedence over
+# the claude.ai login and makes every `claude -p` subprocess fail with 401.
+( cd "$dir" && env -u ANTHROPIC_API_KEY claude -p --resume "$sid" --fork-session \
+  "Write a concise handover document for this session in Markdown, for someone picking up this work later. Cover: what this session was for; key decisions made and why; the current state; what is unfinished or needs attention; anything a successor would otherwise have to rediscover. No preamble." \
+  ) > "$out" 2>"$out.err"
+
+# "not empty" is not enough — an auth failure or API error is also not empty,
+# and unregistering on one would discard the session for a transient error.
+bad=0
+[ -s "$out" ] || bad=1
+[ "$(wc -w < "$out" 2>/dev/null || echo 0)" -lt 40 ] && bad=1
+grep -qiE '^(Failed to authenticate|API Error|Error:)|API key is invalid|Credit balance|rate.?limit' "$out" 2>/dev/null && bad=1
+if [ "$bad" = 0 ]; then
+  { echo; echo "---"; echo "_Archived $(date '+%Y-%m-%d %H:%M') from session \`$sid\` in \`$dir\`._"; } >> "$out"
+  rm -f "$out.err"
+  echo "  handover saved -> ${out#$HOME/}  ($(wc -l < "$out") lines)"
+else
+  echo "  WARNING: handover is empty or an error — NOT unregistering, so nothing is lost." >&2
+  [ -s "$out" ] && { echo "  got:"; sed 's/^/    /' "$out" | head -3; } >&2
+  [ -s "$out.err" ] && { echo "  reason:"; sed 's/^/    /' "$out.err" | tail -5; } >&2
+  rm -f "$out"; exit 1
+fi
+
+"$here/register-session" "$name" --remove 2>/dev/null && echo "  unregistered '$name' (window will not return next morning)"
+echo
+echo "  The conversation itself still exists — resume it any time with:"
+echo "      cd $dir && resume-named $name"

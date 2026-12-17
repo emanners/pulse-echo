@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Task ledger: one front door in, outcomes back up the chain.
+
+The point is that no question is left sitting in a terminal nobody is looking
+at: a task carries where it came from, and completion or blockage reports back
+along that same chain.
+
+It is files on disk, not memory, because a session's launch-time instructions
+do not survive a resume: the chain has to live somewhere a restarted session
+can read. Tasks live in project/AGENTS/tasks/T-NNNN.json under the root.
+
+  task new "<what>" --to <peer> [--from <who>]   open a task and dispatch it
+  task mine [--as <peer>]                        tasks dispatched to me
+  task show <id>
+  task dispatch <id> --to <peer>                 hand it down a layer
+  task done <id> "<what happened>"
+  task blocked <id> "<why, and what it needs>"
+  task status [--all]                            in flight, blocked, done today
+  task digest [--show] [--ack]                   the one line the owner sees
+  task adopt "<what>" [--to <peer>]              record work started directly,
+                                                 so it still surfaces upward
+
+Whoever a task is dispatched to is its owner. `done` and `blocked` both print
+the peer to report to — that is the dispatcher, not the human, unless the
+human dispatched it. The human is PULSE_OWNER (default "the owner"); their
+actor id in the ledger is its lower-case slug.
+"""
+import datetime, glob, json, os, re, sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import pulselib
+from pulselib import OWNER, OWNER_ID
+
+ROOT = pulselib.root()
+DIR = os.path.join(pulselib.agents_dir(ROOT), "tasks")
+os.makedirs(DIR, exist_ok=True)
+now = lambda: datetime.datetime.now().isoformat(timespec="seconds")
+me = os.environ.get("TASK_ACTOR", "")   # a session may set this; else inferred
+
+
+def peers():
+    try:
+        return {s["peer"]: s for s in pulselib.sessions(ROOT) if s.get("peer")}
+    except SystemExit:
+        return {}
+
+
+def load_all():
+    out = []
+    for f in sorted(glob.glob(os.path.join(DIR, "T-*.json"))):
+        try: out.append(json.load(open(f)))
+        except Exception: pass
+    return out
+
+
+def path(tid): return os.path.join(DIR, f"{tid}.json")
+def save(t):   json.dump(t, open(path(t["id"]), "w"), indent=2, ensure_ascii=False)
+
+
+def next_id():
+    n = 0
+    for f in glob.glob(os.path.join(DIR, "T-*.json")):
+        try: n = max(n, int(os.path.basename(f)[2:-5]))
+        except Exception: pass
+    return f"T-{n + 1:04d}"
+
+
+def arg(flag, default=None):
+    return sys.argv[sys.argv.index(flag) + 1] if flag in sys.argv else default
+
+
+def get(tid):
+    p = path(tid)
+    if not os.path.exists(p): sys.exit(f"no such task: {tid}")
+    return json.load(open(p))
+
+
+def check_peer(who):
+    P = peers()
+    if who not in P:
+        sys.exit(f"'{who}' is not an addressable peer. Known: {', '.join(sorted(P))}")
+    return who
+
+
+def report_line(t):
+    """Who this task reports back to: the dispatcher, one layer up."""
+    chain = t.get("chain", [])
+    return chain[-2] if len(chain) >= 2 else (t.get("from") or OWNER_ID)
+
+
+cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+
+# ---------------------------------------------------------------- new / adopt
+if cmd in ("new", "adopt"):
+    text = sys.argv[2] if len(sys.argv) > 2 and not sys.argv[2].startswith("--") else ""
+    if not text: sys.exit('usage: task new "<what>" --to <peer>')
+    to = arg("--to")
+    frm = arg("--from") or (me or OWNER_ID)
+    t = {"id": next_id(), "task": text, "from": frm, "created": now(),
+         "updated": now(), "status": "in-flight",
+         "chain": [frm], "owner": None, "history": []}
+    if cmd == "adopt":
+        # Work the human started by walking into a session directly. It has no
+        # dispatcher, but it must still surface upward when it ends.
+        t["origin"] = "direct"
+        t["owner"] = check_peer(to) if to else (me or None)
+        if t["owner"]: t["chain"].append(t["owner"])
+        t["history"].append({"at": now(), "what": "adopted (started directly, not dispatched)"})
+    else:
+        if not to: sys.exit("task new needs --to <peer>")
+        t["owner"] = check_peer(to); t["chain"].append(to)
+        t["history"].append({"at": now(), "what": f"dispatched to {to} by {frm}"})
+    save(t)
+    print(f"  {t['id']}  -> {t['owner'] or '(unassigned)'}")
+    print(f"  chain: {' -> '.join(t['chain'])}")
+    if t["owner"]:
+        print(f'  tell it:  SendMessage to "{t["owner"]}" — include the task id {t["id"]}')
+
+# ---------------------------------------------------------------- dispatch
+elif cmd == "dispatch":
+    t = get(sys.argv[2]); to = check_peer(arg("--to") or sys.exit("needs --to <peer>"))
+    t["owner"] = to; t["chain"].append(to); t["status"] = "in-flight"; t["updated"] = now()
+    t["history"].append({"at": now(), "what": f"dispatched to {to}"})
+    save(t)
+    print(f"  {t['id']} -> {to}")
+    print(f"  chain: {' -> '.join(t['chain'])}")
+
+# ---------------------------------------------------------------- done/blocked
+elif cmd in ("done", "blocked"):
+    t = get(sys.argv[2])
+    # Flags may sit anywhere; a flag (or its value) is never the note.
+    rest, i = [], 3
+    while i < len(sys.argv):
+        a = sys.argv[i]
+        if a == "--as": i += 2; continue
+        if a.startswith("--"): sys.exit(f"unknown flag {a} (only --as <peer>)")
+        rest.append(a); i += 1
+    note = rest[0] if rest else ""
+    if not note: sys.exit(f'usage: task {cmd} <id> "<what happened>" [--as <peer>]')
+    t["status"] = "done" if cmd == "done" else "blocked"
+    t["report"] = note; t["updated"] = now()
+    t["history"].append({"at": now(), "what": f"{t['status']}: {note}"})
+    save(t)
+    up = report_line(t)
+    print(f"  {t['id']} marked {t['status']}")
+    print(f"  REPORT BACK TO: {up}")
+    print(f'  SendMessage to "{up}" with: [{t["id"]}] {t["status"].upper()} — {note[:70]}')
+    if t["status"] == "blocked":
+        print("  Blocked is a report, not a stop. Say what it needs.")
+
+# ---------------------------------------------------------------- views
+elif cmd == "mine":
+    # A session knows which directory it is in, and the registry maps a
+    # directory to its peer. Ambiguous when several peers share a directory,
+    # so say so rather than guess.
+    who = arg("--as") or me
+    if not who:
+        cwd = os.path.realpath(os.getcwd())
+        hits = sorted({p for p, s in peers().items()
+                       if os.path.realpath(pulselib.expand(s.get("dir", "~"))) == cwd})
+        if len(hits) == 1:
+            who = hits[0]
+            print(f"  (inferred you are '{who}' from this directory)")
+        elif len(hits) > 1:
+            sys.exit(f"several peers share this directory — pass --as one of: {', '.join(hits)}")
+        else:
+            sys.exit("cannot tell which peer you are here — pass --as <peer> or set TASK_ACTOR")
+    rows = [t for t in load_all() if t.get("owner") == who and t["status"] == "in-flight"]
+    print(f"  {len(rows)} task(s) dispatched to {who}:" if rows else f"  nothing in flight for {who}")
+    for t in rows:
+        print(f"    {t['id']}  from {report_line(t)}  {t['task'][:66]}")
+
+elif cmd == "show":
+    t = get(sys.argv[2])
+    print(f"  {t['id']}  [{t['status']}]")
+    print(f"  task:    {t['task']}")
+    print(f"  chain:   {' -> '.join(t['chain'])}")
+    print(f"  owner:   {t.get('owner')}")
+    print(f"  reports to: {report_line(t)}")
+    if t.get("report"): print(f"  report:  {t['report']}")
+    for h in t.get("history", []): print(f"    {h['at']}  {h['what']}")
+
+elif cmd == "status":
+    A = load_all()
+    today = datetime.date.today().isoformat()
+    fl = [t for t in A if t["status"] == "in-flight"]
+    bl = [t for t in A if t["status"] == "blocked"]
+    dn = [t for t in A if t["status"] == "done" and ("--all" in sys.argv or t["updated"].startswith(today))]
+    print(f"  BLOCKED ({len(bl)})")
+    for t in bl:
+        print(f"    {t['id']}  {t.get('owner')}  {t['task'][:50]}")
+        print(f"             needs: {t.get('report', '?')[:70]}  -> report to {report_line(t)}")
+    print(f"\n  IN FLIGHT ({len(fl)})")
+    for t in fl:
+        d = "direct" if t.get("origin") == "direct" else " -> ".join(t["chain"])
+        print(f"    {t['id']}  {t.get('owner') or '(unassigned)'}  {t['task'][:46]}   [{d}]")
+    print(f"\n  DONE{' (all)' if '--all' in sys.argv else ' today'} ({len(dn)})")
+    for t in dn:
+        print(f"    {t['id']}  {t.get('owner')}  {t['task'][:46]}")
+    if bl: sys.exit(1)   # so a check can gate on blocked work
+
+elif cmd == "digest":
+    # The counter the human sees is DERIVED from the ledger rather than carried
+    # in a session's memory, so it survives compaction and a restart: the number
+    # cannot drift from what the files say.
+    #
+    # A blocked task counts as a decision for the human when its chain reports
+    # to them OR its own report names them. The agent's wording decides, so a
+    # report that needs them without naming them is missed. Known limit.
+    A = load_all()
+    SEEN = os.path.join(DIR, ".digest-seen")
+    since = open(SEEN).read().strip() if os.path.exists(SEEN) else ""
+    names_owner = re.compile(r"\b" + re.escape(OWNER) + r"\b", re.I)
+
+    dec = [t for t in A if t["status"] == "blocked"
+           and (report_line(t) == OWNER_ID or names_owner.search(t.get("report", "")))]
+    dec_ids = {t["id"] for t in dec}
+    upd = [t for t in A if t["id"] not in dec_ids and t["updated"] > since
+           and t["status"] in ("done", "blocked")]
+
+    if "--show" in sys.argv:
+        if not dec and not upd:
+            print("  All clear.")
+        if dec:
+            print(f"  DECISIONS ({len(dec)})")
+            for t in dec:
+                print(f"    {t['id']}  {t.get('owner')}  {t['task'][:60]}")
+                print(f"             {t.get('report', '?')[:100]}")
+        if upd:
+            print(f"\n  UPDATES ({len(upd)})")
+            for t in upd:
+                print(f"    {t['id']}  [{t['status']}]  {t.get('owner')}  {t['task'][:54]}")
+    else:
+        if not dec and not upd:
+            print("All clear.")
+        else:
+            bits = []
+            if upd: bits.append(f"{len(upd)} update{'s' if len(upd) != 1 else ''}")
+            if dec: bits.append(f"{len(dec)} decision{'s' if len(dec) != 1 else ''} waiting")
+            print(f"\U0001F4E5 {' · '.join(bits)}. Say \"status\" to see them.")
+
+    if "--ack" in sys.argv:
+        open(SEEN, "w").write(now())
+
+else:
+    sys.stderr.write(__doc__); sys.exit(1)

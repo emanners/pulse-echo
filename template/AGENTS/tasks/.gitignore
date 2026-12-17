@@ -1,0 +1,3 @@
+# Per-machine digest baseline (when the owner last acknowledged the digest).
+# Local state, not shared.
+.digest-seen
